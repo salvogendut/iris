@@ -459,12 +459,18 @@ impl Vino {
         let old = st.int_status;
         st.int_status = (new_status & enable_mask) & isr::MASK;
 
+        // The interrupt line is level-triggered: it follows "any enabled
+        // status bit set". Callers such as intr_status_w clear int_status
+        // before calling here, so `old` can already read 0 when the guest
+        // acknowledges the last pending bit; gating the deassert on
+        // `old != 0` then left the IOC line high forever and stormed the
+        // guest's LOCAL1 handler. Deassert whenever nothing is pending.
         let newly_raised = !old & st.int_status;
         if newly_raised != 0 {
             if let Some(irq) = irq {
                 irq.set(true);
             }
-        } else if st.int_status == 0 && old != 0 {
+        } else if st.int_status == 0 {
             if let Some(irq) = irq {
                 irq.set(false);
             }
@@ -1939,5 +1945,38 @@ mod host_lifetime_tests {
         vino.shutdown(); vino.shutdown();
         assert!(!vino.has_source());
         assert!(weak.upgrade().is_none());
+    }
+}
+
+#[cfg(test)]
+mod irq_level_tests {
+    use super::*;
+    use crate::irq::{InterruptController, IrqLine};
+
+    struct Level(AtomicBool);
+    impl InterruptController for Level {
+        fn set_line(&self, _line: u32, level: bool) {
+            self.0.store(level, Ordering::SeqCst);
+        }
+    }
+
+    /// A guest that acknowledges the last pending status bit through
+    /// INTR_STATUS must see the interrupt line drop. intr_status_w clears the
+    /// bit before raise_interrupt runs, so a deassert gated on the previous
+    /// status being non-zero left the line high and stormed the guest.
+    #[test]
+    fn acknowledging_the_last_pending_bit_drops_the_line() {
+        let line = Arc::new(Level(AtomicBool::new(false)));
+        let vino = Vino::new();
+        vino.set_irq(IrqLine::new(line.clone(), 0));
+        vino.write_reg(reg::CONTROL, ctrl::CHA_FIELD_INT_EN);
+        {
+            let mut st = vino.state.lock();
+            let irq = vino.irq.lock().clone();
+            Vino::raise_interrupt(&mut st, &irq, isr::CHA_EOF);
+        }
+        assert!(line.0.load(Ordering::SeqCst), "end of field raises the line");
+        vino.write_reg(reg::INTR_STATUS, !isr::CHA_EOF);
+        assert!(!line.0.load(Ordering::SeqCst), "acknowledging it lowers the line");
     }
 }
