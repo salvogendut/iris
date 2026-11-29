@@ -459,20 +459,10 @@ impl Vino {
         let old = st.int_status;
         st.int_status = (new_status & enable_mask) & isr::MASK;
 
-        // The interrupt line is level-triggered: it follows "any enabled
-        // status bit set". Callers such as intr_status_w clear int_status
-        // before calling here, so `old` can already read 0 when the guest
-        // acknowledges the last pending bit; gating the deassert on
-        // `old != 0` then left the IOC line high forever and stormed the
-        // guest's LOCAL1 handler. Deassert whenever nothing is pending.
-        let newly_raised = !old & st.int_status;
-        if newly_raised != 0 {
+        // The IOC sees the aggregate level across both channels.
+        if (old == 0) != (st.int_status == 0) {
             if let Some(irq) = irq {
-                irq.set(true);
-            }
-        } else if st.int_status == 0 {
-            if let Some(irq) = irq {
-                irq.set(false);
+                irq.set(st.int_status != 0);
             }
         }
     }
@@ -534,13 +524,9 @@ impl Vino {
 
     fn intr_status_w(st: &mut VinoState, irq: &Option<IrqLine>, val: u32) {
         // A 0-bit in the written value clears the corresponding status bit.
-        for bit in 0..6u32 {
-            if val & (1 << bit) == 0 {
-                st.int_status &= !(1 << bit);
-            }
-        }
-        let cur = st.int_status;
-        Self::raise_interrupt(st, irq, cur);
+        // Leave the old status intact until raise_interrupt compares the levels.
+        let remaining = st.int_status & val;
+        Self::raise_interrupt(st, irq, remaining);
     }
 
     // ── Descriptor operations ─────────────────────────────────────────────
@@ -1947,23 +1933,23 @@ mod irq_level_tests {
         }
     }
 
-    /// A guest that acknowledges the last pending status bit through
-    /// INTR_STATUS must see the interrupt line drop. intr_status_w clears the
-    /// bit before raise_interrupt runs, so a deassert gated on the previous
-    /// status being non-zero left the line high and stormed the guest.
+    /// Acknowledging one channel must leave the IOC asserted until both clear.
     #[test]
     fn acknowledging_the_last_pending_bit_drops_the_line() {
         let line = Arc::new(Level(AtomicBool::new(false)));
         let vino = Vino::new();
         vino.set_irq(IrqLine::new(line.clone(), 0));
-        vino.write_reg(reg::CONTROL, ctrl::CHA_FIELD_INT_EN);
+        vino.write_reg(reg::CONTROL, ctrl::CHA_FIELD_INT_EN | ctrl::CHB_FIELD_INT_EN);
         {
             let mut st = vino.state.lock();
             let irq = vino.irq.lock().clone();
-            Vino::raise_interrupt(&mut st, &irq, isr::CHA_EOF);
+            Vino::raise_interrupt(&mut st, &irq, isr::CHA_EOF | isr::CHB_EOF);
         }
         assert!(line.0.load(Ordering::SeqCst), "end of field raises the line");
         vino.write_reg(reg::INTR_STATUS, !isr::CHA_EOF);
+        assert_eq!(vino.read_reg(reg::INTR_STATUS), isr::CHB_EOF);
+        assert!(line.0.load(Ordering::SeqCst));
+        vino.write_reg(reg::INTR_STATUS, !isr::CHB_EOF);
         assert!(!line.0.load(Ordering::SeqCst), "acknowledging it lowers the line");
     }
 }
