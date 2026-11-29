@@ -23,36 +23,10 @@ pub const MIPS_LOG_INSN: u32 = 0x0001; // per-instruction disassembly trace
 pub const MIPS_LOG_TLB:  u32 = 0x0002; // TLB read/write/probe
 pub const MIPS_LOG_MEM:  u32 = 0x0004; // uncached memory accesses
 pub const MIPS_LOG_FPU:  u32 = 0x0008; // FP compare/condmove/convert operand+result trace
-pub const MIPS_LOG_CP0:  u32 = 0x0010; // CP0 register traffic: EPC/EntryHi/XContext writes,
-                                       // ECC and CacheErr accesses, Status.DE transitions
-
-/// Opt-in gate for the `developerx` Coprocessor-Unusable break (see the three
-/// `handle_exception*` wrappers). Off unless `IRIS_BREAK_CPU=1`.
-///
-/// Must be opt-in: a CpU exception is a perfectly ordinary event — lazy FPU
-/// enable raises one on purpose every time a process first touches the FPU —
-/// so breaking on all of them unconditionally stops the machine constantly and
-/// breaks any test that exercises the CU0/CU1 gates on purpose.
-#[cfg(feature = "developerx")]
-fn cpu_unusable_break_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("IRIS_BREAK_CPU").map(|v| v == "1").unwrap_or(false))
-}
 
 #[cfg(feature = "developer")]
 #[inline(always)]
 fn mips_log(bit: u32) -> bool {
-    devlog_is_active(LogModule::Mips) && (devlog_mask(LogModule::Mips) & bit) != 0
-}
-
-/// Like `mips_log`, but live in every build.
-///
-/// The IP28 bring-up traces this gates were plain environment variables that
-/// worked in release, and the machines they diagnose are booted in release —
-/// so they keep that reach. The cost is two relaxed atomic loads, against the
-/// `getenv` per call some of them used to do.
-#[inline(always)]
-fn mips_log_always(bit: u32) -> bool {
     devlog_is_active(LogModule::Mips) && (devlog_mask(LogModule::Mips) & bit) != 0
 }
 
@@ -4731,142 +4705,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
     /// Handle an exception: update CP0 registers and jump to handler vector.
     /// Takes an ExecStatus with EXEC_IS_EXCEPTION set; extracts code and TLB-refill flag.
-    /// IP28 bring-up: dump everything about the one exception whose BadVAddr
-    /// is `IRIS_IP28_EXC_VADDR`.
-    ///
-    /// A first-N trace is useless for a fault that lands after thousands of
-    /// ordinary TLB misses, and reading the register file from the monitor
-    /// afterwards shows the guest's panic handler, not the fault. Costs one
-    /// relaxed load per exception on the R10000 model and folds away on every
-    /// other; exceptions are not a hot path.
-    #[inline]
-    fn ip28_trace_exception(&self, status: ExecStatus) {
-        if !C::R10K_CACHE_OPS {
-            return;
-        }
-        static WANT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-        let want = *WANT.get_or_init(|| {
-            std::env::var("IRIS_IP28_EXC_VADDR").ok().and_then(|v| {
-                let v = v.trim();
-                if v.is_empty() { return None; }
-                u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()
-            })
-        });
-        let Some(want) = want else { return };
-
-        // Keep the run-up. The exception that panics the guest is the second
-        // one: the first is an ordinary miss, and its handler then faults.
-        // Only the run-up says what the handler was handed, and BadVAddr has
-        // already been overwritten by the time the match fires.
-        static RING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        const KEEP: usize = 12;
-        let line = format!(
-            "code={:<2} pc={:#018x} bd={} badvaddr={:#018x} xcontext={:#018x} \
-             context={:#018x} entryhi={:#018x} ra={:#018x}",
-            (status & CAUSE_EXCCODE_MASK) >> 2,
-            self.core.pc,
-            self.core.in_delay_slot as u8,
-            self.core.cp0_badvaddr,
-            self.core.cp0_xcontext,
-            self.core.cp0_context,
-            self.core.cp0_entryhi,
-            self.core.read_gpr(31),
-        );
-        if let Ok(mut ring) = RING.lock() {
-            if ring.len() == KEEP {
-                ring.remove(0);
-            }
-            ring.push(line);
-            if want == self.core.cp0_badvaddr {
-                eprintln!("ip28exc: --- last {} exceptions, oldest first ---", ring.len());
-                for (i, l) in ring.iter().enumerate() {
-                    eprintln!("ip28exc: [{i}] {l}");
-                }
-            }
-        }
-
-        if want != self.core.cp0_badvaddr {
-            return;
-        }
-        const NAMES: [&str; 32] = [
-            "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
-            "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
-            "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
-            "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
-        ];
-        let code = (status & CAUSE_EXCCODE_MASK) >> 2;
-        eprintln!(
-            "ip28exc: code={code} pc={:#018x} delay_slot={} badvaddr={:#018x} status={:#010x}",
-            self.core.pc, self.core.in_delay_slot, self.core.cp0_badvaddr,
-            self.core.cp0_status,
-        );
-        for i in 0..32u32 {
-            if self.core.read_gpr(i) == self.core.cp0_badvaddr {
-                eprintln!("ip28exc:   {} (${i}) holds the bad address", NAMES[i as usize]);
-            }
-        }
-        for chunk in (0..32u32).collect::<Vec<_>>().chunks(4) {
-            let mut line = String::from("ip28exc: ");
-            for &i in chunk {
-                line.push_str(&format!(" {:>4}={:#018x}", NAMES[i as usize], self.core.read_gpr(i)));
-            }
-            eprintln!("{line}");
-        }
-    }
-
     fn handle_exception(&mut self, status: ExecStatus) -> ExecStatus {
-        self.ip28_trace_exception(status);
-        // In developer builds, bus/address error exceptions break into the
-        // monitor at the fault site rather than dispatching to the MIPS
-        // vector — must be decided before deliver_exception runs, since that
-        // overwrites core.pc with the vector address. EPC's predicted value
-        // (what deliver_exception is about to write) is computed the same
-        // way deliver_exception itself computes it, just far enough ahead to
-        // decide whether to bail on vectoring at all.
-        #[cfg(feature = "developerx")]
-        {
-            let was_exl = (self.core.cp0_status & STATUS_EXL) != 0;
-            let epc = if was_exl {
-                self.core.cp0_epc // preserved from the first exception
-            } else if self.core.in_delay_slot {
-                self.core.pc.wrapping_sub(4)
-            } else {
-                self.core.pc
-            };
-            let exc_code = (status & CAUSE_EXCCODE_MASK) >> 2;
-            if exc_code == EXC_IBE || exc_code == EXC_DBE {
-                eprintln!("BUS ERROR ({}) at PC={:#010x} EPC={:#010x}",
-                    if exc_code == EXC_IBE { "IBE" } else { "DBE" },
-                    self.core.pc, epc);
-                return EXEC_BREAKPOINT;
-            }
-            if exc_code == EXC_ADEL || exc_code == EXC_ADES {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_ADEL { "ADEL" } else { "ADES" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-            // Coprocessor Unusable. Worth breaking at the fault site: IRIX's
-            // `VEC_cpfault` panics "kernel used coprocessor" whenever a CpU
-            // arrives with SR_PREVMODE == 0, and it checks that *before*
-            // looking at Cause.CE — so the guest message names no coprocessor,
-            // and by the time it prints, the handler has rewritten Status.
-            // Stopping here preserves the state that actually caused it.
-            if exc_code == EXC_CPU && cpu_unusable_break_enabled() {
-                let ce = (self.core.cp0_cause & CAUSE_CE_MASK) >> CAUSE_CE_SHIFT;
-                eprintln!("COPROCESSOR UNUSABLE (CE={}) at PC={:#018x} EPC={:#018x} Status={:#010x} Cause={:#010x} priv={:?}",
-                    ce, self.core.pc, epc, self.core.cp0_status, self.core.cp0_cause,
-                    self.core.get_privilege_mode());
-                return EXEC_BREAKPOINT;
-            }
-            if (exc_code == EXC_TLBL || exc_code == EXC_TLBS) && (self.core.cp0_badvaddr as u32 == 0xFF800000) {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_TLBL { "TLBL" } else { "TLBS" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-        }
-
         // Clear LLBit on any exception
         self.cache.set_llbit(false);
 
@@ -4904,59 +4743,10 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     /// this (it knows both as compile-time constants and would otherwise
     /// have to store them to memory purely to have them read straight back).
     ///
-    /// Identical in every other respect, including the `developerx`
-    /// bus/address-error monitor break, the LLBit clear, `syscall_pending`,
-    /// the nutlb flush, and the trailing `in_delay_slot = false`.
+    /// Identical in every other respect, including the LLBit clear,
+    /// `syscall_pending`, the nutlb flush, and the trailing `in_delay_slot = false`.
     #[cfg(feature = "jitv2")]
     fn handle_exception_at(&mut self, status: ExecStatus, fault_pc: u64, bd: bool) -> ExecStatus {
-        #[cfg(feature = "developerx")]
-        {
-            let was_exl = (self.core.cp0_status & STATUS_EXL) != 0;
-            let epc = if was_exl {
-                self.core.cp0_epc
-            } else if bd {
-                fault_pc.wrapping_sub(4)
-            } else {
-                fault_pc
-            };
-            let exc_code = (status & CAUSE_EXCCODE_MASK) >> 2;
-            if exc_code == EXC_IBE || exc_code == EXC_DBE {
-                eprintln!("BUS ERROR ({}) at PC={:#010x} EPC={:#010x}",
-                    if exc_code == EXC_IBE { "IBE" } else { "DBE" },
-                    fault_pc, epc);
-                return EXEC_BREAKPOINT;
-            }
-            if exc_code == EXC_ADEL || exc_code == EXC_ADES {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_ADEL { "ADEL" } else { "ADES" },
-                    fault_pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-            // Coprocessor Unusable. Worth breaking at the fault site: IRIX's
-            // `VEC_cpfault` panics "kernel used coprocessor" whenever a CpU
-            // arrives with SR_PREVMODE == 0, and it checks that *before*
-            // looking at Cause.CE — so the guest message names no coprocessor,
-            // and by the time it prints, the handler has rewritten Status.
-            // Stopping here preserves the state that actually caused it.
-            if exc_code == EXC_CPU && cpu_unusable_break_enabled() {
-                let ce = (self.core.cp0_cause & CAUSE_CE_MASK) >> CAUSE_CE_SHIFT;
-                // `fault_pc`, NOT `core.pc`: on this (jitv2) path compiled code
-                // supplies the faulting address explicitly and may not have
-                // materialized `core.pc` yet, so reading the field would report
-                // a stale or unrelated PC.
-                eprintln!("COPROCESSOR UNUSABLE (CE={}) at PC={:#018x} EPC={:#018x} Status={:#010x} Cause={:#010x} priv={:?} [jit]",
-                    ce, fault_pc, epc, self.core.cp0_status, self.core.cp0_cause,
-                    self.core.get_privilege_mode());
-                return EXEC_BREAKPOINT;
-            }
-            if (exc_code == EXC_TLBL || exc_code == EXC_TLBS) && (self.core.cp0_badvaddr as u32 == 0xFF800000) {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_TLBL { "TLBL" } else { "TLBS" },
-                    fault_pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-        }
-
         self.cache.set_llbit(false);
         self.core.syscall_pending = false;
 
@@ -4988,50 +4778,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     /// varies for them.
     #[cfg(feature = "jitv2")]
     fn handle_exception_syscall(&mut self, status: ExecStatus) -> ExecStatus {
-        #[cfg(feature = "developerx")]
-        {
-            let was_exl = (self.core.cp0_status & STATUS_EXL) != 0;
-            let epc = if was_exl {
-                self.core.cp0_epc
-            } else if self.core.in_delay_slot {
-                self.core.pc.wrapping_sub(4)
-            } else {
-                self.core.pc
-            };
-            let exc_code = (status & CAUSE_EXCCODE_MASK) >> 2;
-            if exc_code == EXC_IBE || exc_code == EXC_DBE {
-                eprintln!("BUS ERROR ({}) at PC={:#010x} EPC={:#010x}",
-                    if exc_code == EXC_IBE { "IBE" } else { "DBE" },
-                    self.core.pc, epc);
-                return EXEC_BREAKPOINT;
-            }
-            if exc_code == EXC_ADEL || exc_code == EXC_ADES {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_ADEL { "ADEL" } else { "ADES" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-            // Coprocessor Unusable. Worth breaking at the fault site: IRIX's
-            // `VEC_cpfault` panics "kernel used coprocessor" whenever a CpU
-            // arrives with SR_PREVMODE == 0, and it checks that *before*
-            // looking at Cause.CE — so the guest message names no coprocessor,
-            // and by the time it prints, the handler has rewritten Status.
-            // Stopping here preserves the state that actually caused it.
-            if exc_code == EXC_CPU && cpu_unusable_break_enabled() {
-                let ce = (self.core.cp0_cause & CAUSE_CE_MASK) >> CAUSE_CE_SHIFT;
-                eprintln!("COPROCESSOR UNUSABLE (CE={}) at PC={:#018x} EPC={:#018x} Status={:#010x} Cause={:#010x} priv={:?}",
-                    ce, self.core.pc, epc, self.core.cp0_status, self.core.cp0_cause,
-                    self.core.get_privilege_mode());
-                return EXEC_BREAKPOINT;
-            }
-            if (exc_code == EXC_TLBL || exc_code == EXC_TLBS) && (self.core.cp0_badvaddr as u32 == 0xFF800000) {
-                eprintln!("ADDRESS ERROR ({}) at PC={:#010x} EPC={:#010x} BadVAddr={:#010x}",
-                    if exc_code == EXC_TLBL { "TLBL" } else { "TLBS" },
-                    self.core.pc, epc, self.core.cp0_badvaddr);
-                return EXEC_BREAKPOINT;
-            }
-        }
-
         self.cache.set_llbit(false);
         self.core.syscall_pending = true;
         crate::cpu::mips_core::deliver_exception(&mut self.core, status);
@@ -7399,44 +7145,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         if C::R10K_CACHE_OPS {
             self.cache.set_cache_ecc(self.core.cp0_ecc);
         }
-        // IP28 cache-error investigation (`log mips mask cp0`). Two kinds
-        // of op are worth seeing: one carrying non-zero check bits, which is a
-        // guest staging a parity error on purpose, and any op from outside the
-        // PROM — i.e. from a loaded diagnostic, which runs out of XKPHYS.
-        //
-        // Both halves of that gate were learned the hard way. Gating on ECC
-        // alone hid every op the IDE issued, because the IDE's ECC reads back
-        // zero: the exact symptom under investigation was also blinding the
-        // instrument to its cause. The cap then has to be generous, because a
-        // cap of 600 silently truncated a run at precisely the boundary and
-        // made a partial picture look like the whole one. It exists only so a
-        // hot loop cannot rewrite the timing it is measuring.
-        if crate::cpu::mips_core::cachediag_on() {
-            let from_prom = (self.core.pc >> 32) == 0xFFFF_FFFF;
-            // CBARRIER is pure ordering: it names no line and carries no check
-            // bits, and it outnumbers everything else ~8:1 (83534 of 94322 in
-            // one IDE run). Tracing it swamped the log and slowed the guest
-            // enough that the run no longer reached the loop being studied —
-            // so drop it unless it is carrying staged check bits.
-            let noise = op == C_R10K_CBARRIER && self.core.cp0_ecc == 0;
-            if (self.core.cp0_ecc != 0 || !from_prom) && !noise {
-                const CACHE_TRACE_CAP: u32 = 200_000;
-                static SEEN: std::sync::atomic::AtomicU32 =
-                    std::sync::atomic::AtomicU32::new(0);
-                let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n < CACHE_TRACE_CAP {
-                    crate::dlog!(LogModule::Mips,
-                        "ip28cd: CACHE op={:#04x} sel={} vaddr={:#018x} ECC={:#010x} \
-                         TagHi:Lo={:#010x}:{:#018x} pc={:#018x}",
-                        op, sel, virt_addr, self.core.cp0_ecc,
-                        self.core.cp0_taghi, self.core.cp0_taglo, self.core.pc);
-                } else if n == CACHE_TRACE_CAP {
-                    crate::dlog!(LogModule::Mips,
-                        "ip28cd: CACHE trace capped at {CACHE_TRACE_CAP} ops \
-                         — output past this point is incomplete");
-                }
-            }
-        }
         // Call unified cache interface
         let result = self.cache.cache_op(cache_op, virt_addr, phys_addr_or_taglo);
         // An I-cache write-back of a line with bad parity raises a Cache
@@ -7710,7 +7418,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let rt_reg = d.rt as u32;
         let rd_val = d.rd as u32;
         let value = self.core.read_cp0(rd_val);
-        self.ip28_cp0_trace("mfc0", rd_val, value);
         // Sign-extend 32-bit value to 64 bits
         self.core.write_gpr(rt_reg, value as u32 as i32 as i64 as u64);
         self.handle_exec_complete()
@@ -7721,7 +7428,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let rt_reg = d.rt as u32;
         let rd_val = d.rd as u32;
         let value = self.core.read_cp0(rd_val);
-        self.ip28_cp0_trace("dmfc0", rd_val, value);
         self.core.write_gpr(rt_reg, value);
         self.handle_exec_complete()
     }
@@ -7739,7 +7445,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
     fn exec_mtc0(&mut self, d: &DecodedInstr) -> ExecStatus {
         let rt_val = self.core.read_gpr(d.rt as u32);
-        self.ip28_cp0_trace("mtc0", d.rd as u32, rt_val);
         let rd_val = d.rd as u32;
 
         // MTC0 moves the whole register. DMTC0 differs in what the
@@ -7774,22 +7479,8 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
     }
 
     // DMTC0 - Doubleword Move To CP0 (MIPS III)
-    /// IP28 bring-up: watch the cache-tag CP0 registers (26 ECC, 28 TagLo,
-    /// 29 TagHi) under `log mips mask cp0`. Only the R10000 model compiles
-    /// this in.
-    ///
-    /// The env-var form this replaced did an uncached `getenv` on every
-    /// DMTC0/MTC0, armed or not.
-    #[inline(always)]
-    fn ip28_cp0_trace(&self, what: &str, reg: u32, val: u64) {
-        if C::R10K_CACHE_OPS && matches!(reg, 26 | 28 | 29) && mips_log_always(MIPS_LOG_CP0) {
-            crate::dlog!(LogModule::Mips, "ip28cp0: {what} ${reg} = {val:#018x}");
-        }
-    }
-
     fn exec_dmtc0(&mut self, d: &DecodedInstr) -> ExecStatus {
         let rt_val = self.core.read_gpr(d.rt as u32);
-        self.ip28_cp0_trace("dmtc0", d.rd as u32, rt_val);
         let rd_val = d.rd as u32;
         self.core.write_cp0(rd_val, rt_val);
         self.handle_cp0_side_effects(rd_val);
@@ -7970,31 +7661,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
 
     // TLBWI - Write Indexed TLB Entry
     // Writes CP0.EntryHi, CP0.EntryLo0, CP0.EntryLo1, and CP0.PageMask to the TLB entry indexed by CP0.Index
-    /// Report every TLB write, under `log mips mask tlb`.
-    ///
-    /// `IRIS_IP28_TLBW=wired` additionally narrows it to writes below CP0
-    /// Wired — the mappings a kernel means never to be evicted. That stays an
-    /// environment variable because it selects a *subset*, which the module
-    /// mask has no way to express; the on/off is devlog's.
-    #[inline]
-    fn ip28_trace_tlb_write(&self, op: &str, index: usize, entry: &crate::cpu::mips_tlb::TlbEntry) {
-        if !mips_log_always(MIPS_LOG_TLB) {
-            return;
-        }
-        static WIRED_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let wired_only = *WIRED_ONLY.get_or_init(|| {
-            matches!(std::env::var("IRIS_IP28_TLBW").as_deref(), Ok("wired"))
-        });
-        if wired_only && index >= self.core.cp0_wired as usize {
-            return;
-        }
-        crate::dlog!(LogModule::Mips,
-            "ip28tlbw: {op} idx={index:<2} wired={} entryhi={:#018x} lo0={:#018x} lo1={:#018x} \
-             mask={:#x} pc={:#018x}",
-            self.core.cp0_wired, entry.entry_hi, entry.entry_lo[0], entry.entry_lo[1],
-            entry.page_mask, self.core.pc);
-    }
-
     fn exec_tlbwi(&mut self) -> ExecStatus {
         // The slot is Index[5:0]. Masking rather than `%` matters twice:
         //
@@ -8020,7 +7686,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             return self.handle_exec_complete();
         }
         let entry = self.create_tlb_entry_from_cp0();
-        self.ip28_trace_tlb_write("tlbwi", index, &entry);
         self.tlb.write(index, entry);
         self.note_tlb_write_conflict();
         // Flushes the nutlb too — the TLB it caches just changed.
@@ -8050,7 +7715,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
             return self.handle_exec_complete();
         }
         let entry = self.create_tlb_entry_from_cp0();
-        self.ip28_trace_tlb_write("tlbwr", index, &entry);
         self.tlb.write(index, entry);
         self.note_tlb_write_conflict();
         self.nanotlb_invalidate();
@@ -8247,16 +7911,6 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         // code through the kernel translator. The flush alone cannot cover it: it
         // *guarantees* the next access misses and therefore calls `translate_fn`.
         self.resync_privilege_state();
-
-        // `log mips mask cp0`. If the target's top half is already gone by
-        // the time we get here, the guest wrote a truncated EPC; if it is
-        // intact and the next fetch is truncated anyway, the loss is
-        // downstream of this.
-        if C::R10K_CACHE_OPS && mips_log_always(MIPS_LOG_CP0) {
-            crate::dlog!(LogModule::Mips,
-                "ip28epc: eret -> {target:#018x} (epc={:#018x} errorepc={:#018x} status={:#010x})",
-                self.core.cp0_epc, self.core.cp0_errorepc, self.core.cp0_status);
-        }
 
         // ERET jumps immediately without delay slot
         self.core.pc = target;
@@ -10851,9 +10505,7 @@ pub struct MipsCpu<T: Tlb, C: CpuModel> {
     /// Where another thread holds this CPU still.
     park: Arc<crate::cpu::smp::ParkSlot>,
     pub fasttick_count: Arc<AtomicU64>,
-    debug: Arc<AtomicBool>,
     exception_mask: Arc<AtomicU32>,
-    trace_file: Arc<Mutex<Option<std::io::BufWriter<std::fs::File>>>>,
     #[cfg(feature = "idle-pause")]
     idle_profile_on: Arc<AtomicBool>,
     #[cfg(feature = "idle-pause")]
@@ -10924,9 +10576,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> MipsCpu<T, C> {
             ppmem_bitmap_ptr,
             park,
             fasttick_count,
-            debug: Arc::new(AtomicBool::new(false)),
             exception_mask: Arc::new(AtomicU32::new(0)),
-            trace_file: Arc::new(Mutex::new(None)),
             #[cfg(feature = "idle-pause")]
             idle_profile_on,
             #[cfg(feature = "idle-pause")]

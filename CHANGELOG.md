@@ -36,10 +36,75 @@ hashes are given where a change is easiest to understand by reading the commit.
 - Embedded hosts receive a distinct powered-off state after disk flushing.
 - Embedded frontends reject incomplete snapshots in their own storage folder.
 
+### Front ends
+
+- A native Linux front end, `iris-gtk`, built with GTK 4 and libadwaita over
+  the same controllers the Mac app uses: the machine library as a sidebar,
+  the machine page with its last screen and saved states, the status bar's
+  device lights, the guest display, the machine settings, the New Machine
+  wizard, Preferences, the serial console, Check Networking, the camera test
+  and the help pages. It needs GTK 4.12 and libadwaita 1.5. Build it with
+  `cargo run -p iris-gui-gtk --release`; the Linux packages still ship the
+  egui app.
+- The mouse follows the host pointer over the Linux app's display instead of
+  being captured: GTK 4 offers no pointer lock, and Wayland only through
+  protocols it does not expose.
+- The Linux and Mac apps can do what only the egui app could: make a blank
+  disk image (raw or CHD, in the background, never replacing a file), set a machine's
+  Ethernet address, keep a CD changer's discs, make a disk a scratch volume,
+  turn its write cache off, give a DaynaPort its address and subnet, shift
+  the guest's clock, serve a folder over TFTP or rsh, and read the
+  benchmark's figures as a table rather than a block of text. A dual Newport
+  draws both heads again: the native shells had been showing only the first.
+- Mac app: **View > Size Window to Display** sizes the window to the guest's
+  picture, with no black border and nothing to scroll.
+- Mac app: the display's scroll bars now follow every resize (edges, corners,
+  the sidebar), appear only when the picture does not fit, and the scroll
+  wheel scrolls a large picture while the mouse is not captured.
+- Mac app: the hidden library slides in and out; in full screen it slides in
+  over the display without moving it, and the status bar comes up before the
+  pointer reaches the Dock.
+- Mac and Linux apps: New Machine sits in the library sidebar rather than the
+  toolbar. On the Mac the machine capsule only shows the machine (no menu),
+  and the sidebar is narrower with tighter rows.
+
 ### Snapshots
 
 - A failed snapshot load leaves the machine stopped, on every machine, and a snapshot of
   another machine, CPU, disk or memory size is refused before anything is touched.
+
+### Tracing cleanup
+
+- The `debug` commands of `rtc`, `ps2`, `vino`, `scsi`, `rex`, `vc2`, `xmap`,
+  `cmap`, `bt445` and `dcb`, and `eeprom on|off` and `nveeprom on|off`, are
+  gone; `log <module> on` does the same (`log scsi1` for the second SCSI
+  controller).
+- `pit debug`, `net debug`, `phys error` and `phys hole` are gone: `log ioc`,
+  `log net` and the new `log phys` replace them. The timer and packet traces
+  need a `developer` build.
+- `IRIS_IP30_TRACE`, `IRIS_IP32_MEC_TRACE`, `IRIS_O2_AUDIO_TRACE`,
+  `IRIS_RSH_TRACE` and `IRIS_TFTP_TRACE` are gone: `log heart`, `log net` and
+  `log o2audio` show the same events (`log heart` also logs every HEART
+  register access and interrupt edge). The old traces wrote to stderr from
+  launch; `log` output goes to monitor clients, or to a file with
+  `log <module> file PATH`. `IRIS_IP32_HOT` is gone too; its counters were
+  never shown anywhere.
+- The CPU `debug` command is gone: `log mips mask insn` and `log mips on`
+  print each instruction `run` and `step` execute, and `log mips file PATH`
+  writes them to a file.
+- `phys trace` and the physical `trace` alias are gone: `log phys on` logs
+  every physical bus access. That and the `hit` category of `log l1i` and
+  `log l1d` need a `developer` build; before, every build but `lightning` paid
+  a check per access for them.
+- The `IRIS_IP28_*` bring-up variables (cache ops, watch window, exception
+  address, TLB writes, GPR watch) and the `cp0` category of `log mips` are
+  gone, as is the stderr line printed on every R10000 secondary-cache
+  Index_Load_Tag. Only the TLB-write trace has a replacement:
+  `log mips mask tlb` in a `developer` build. Cache ops, the watch window
+  and the exception address have none.
+  `bp add ADDR if REG==VAL` breaks at a PC on a register value, but nothing
+  reports every write to a register, so it replaces `IRIS_IP28_WATCHGPR`
+  only in part.
 
 ### Serial ports
 
@@ -682,6 +747,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Networking
 
+- Live NAT port forwards on every machine keep working when edited rules reuse
+  their existing host ports, including changes between loopback and LAN access.
 - IRIX 6.5.30 guests mount the NFS share with `mount -o proto=udp`; a plain
   `mount` still fails there (see HELP.md).
 - A guest re-addressed onto another subnet after boot gets its new gateway
@@ -937,6 +1004,11 @@ image) where the guest test suites showed they differed:
   panel's width; coloured buttons (Start, Stop, Create, …) have white text;
   the status footer says "No network" instead of a network light on a machine
   with networking off, and names a stream network.
+
+### Developer builds
+
+- The `debug_cache` feature is gone.
+- The `developer_ip7` and `developerx` features and `IRIS_BREAK_CPU` are gone.
 
 ## October 2026
 

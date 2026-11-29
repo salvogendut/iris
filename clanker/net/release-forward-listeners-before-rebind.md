@@ -1,19 +1,18 @@
 # Release old forwarding sockets before rebinding their ports
 
-Prismatic's live Network save exposed `Address already in use` when changing
-the bind scope of an existing forward. Editing a rule set could also lose
-unchanged forwards whose host ports appeared in both sets.
+Editing live NAT forwards could log `Address already in use` and lose rules
+whose host ports appeared in both the old and new sets. Changing the guest
+port or switching between loopback and all-interface binds exposed it.
 
 `NatEngine::rebind_forwards` split off transient FTP listeners but left the
-static TCP listeners and UDP sockets alive during `bind_forwards`. They were
-only dropped when assigning the replacement vectors, after binding had failed.
+static TCP listeners and UDP sockets alive during `bind_forwards`. Assigning
+the replacement vectors released the old sockets only after binding failed.
 
-Clear both old static listener collections before binding replacements. Keep
-the split-off transient listeners and established connection maps untouched.
-The directed `live_forward_rebind_reuses_ports_and_preserves_transient_listeners`
-test covers repeated TCP/UDP ports, guest-port changes, both bind scopes, removal
-and transient FTP listeners. Test-created transient listeners must be nonblocking,
-just like the actual FTP path, because an engine pass polls their `accept` loop.
+Clear both static listener collections before binding replacements. Preserve
+the transient FTP listeners and established connection maps. The regression
+`live_forward_rebind_reuses_ports_and_preserves_transient_listeners` covers
+reused TCP/UDP ports, bind scopes, removal and the transient listener. Its FTP
+listener must be nonblocking, as the real FTP path is: a pump polls `accept`.
 
 The same release-before-bind ordering applies to renewed `Link`s: SEEQ can
 restart before its detached old backend observes the stop flag. Renewed links

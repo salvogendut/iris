@@ -40,8 +40,13 @@ fn live_forward_rebind_reuses_ports_and_preserves_transient_listeners() {
     net.e.add_ftp_data_forward(transient, 40000);
     // Reusing an unchanged port must work, as must replacing its guest port
     // or switching between loopback and all-interface binds.
-    for bind in [ForwardBind::Localhost, ForwardBind::Any, ForwardBind::Localhost] {
-        rules[0].guest_port += 1;
+    for (bind, guest_port) in [
+        (ForwardBind::Localhost, 23), // unchanged rule set
+        (ForwardBind::Localhost, 24),
+        (ForwardBind::Any, 25),
+        (ForwardBind::Localhost, 26),
+    ] {
+        rules[0].guest_port = guest_port;
         for rule in &mut rules { rule.bind = bind.clone(); }
         net.e.ctl.set_port_forwards(rules.clone());
         net.pump();
@@ -53,7 +58,9 @@ fn live_forward_rebind_reuses_ports_and_preserves_transient_listeners() {
         assert_eq!(addr.ip(), expected);
         assert_eq!(addr.port(), tcp_port);
         assert_eq!(net.e.tcp_fwd_listeners[0].guest_port, rules[0].guest_port);
-        assert_eq!(net.e.udp_fwd_listeners[0].sock.local_addr().unwrap().ip(), expected);
+        let udp_addr = net.e.udp_fwd_listeners[0].sock.local_addr().unwrap();
+        assert_eq!(udp_addr.ip(), expected);
+        assert_eq!(udp_addr.port(), udp_port);
         assert_eq!(net.e.tcp_fwd_listeners[1].listener.local_addr().unwrap(), transient_addr);
     }
     net.e.ctl.set_port_forwards(vec![]);
