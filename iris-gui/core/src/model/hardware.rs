@@ -3,7 +3,7 @@
 //! is refitted when the profile changes. No UI.
 
 use iris::config::*;
-use iris::devices::DeviceModel;
+use iris::devices::{BoardConfig, DeviceModel};
 use iris::topology::{scsi_target, scsi_target_slot, DeviceFamily, DevicePlacement, MachineSlotKind};
 
 /// The Indy and Indigo2 family: the machines built around the MC memory
@@ -11,6 +11,24 @@ use iris::topology::{scsi_target, scsi_target_slot, DeviceFamily, DevicePlacemen
 /// Indigo2) a motherboard EEPROM.
 pub fn mc_machine(profile: MachineProfile) -> bool {
     matches!(profile, MachineProfile::IndyIp24 | MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28)
+}
+
+/// The Ethernet's mode and, in PCAP mode, its host interface.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ethernet {
+    pub mode: NetMode,
+    pub iface: Option<String>,
+}
+
+/// The Ethernet's mode and interface as the entry says, without `MachineConfig::network`, which expects a config that
+/// validates. It places every device of the machine, so a caller on a frame path keeps the answer until the config changes.
+pub fn ethernet(cfg: &MachineConfig) -> Ethernet {
+    let net = cfg.net_end();
+    match net.end() {
+        Ok((NetMode::Pcap, iface)) => Ethernet { mode: NetMode::Pcap, iface: iface.map(String::from) },
+        Ok((mode, _)) => Ethernet { mode, iface: None },
+        Err(_) => Ethernet::default(),
+    }
 }
 
 /// Whether `profile` has the Indigo2's motherboard EEPROM (`nveeprom`). The
@@ -71,12 +89,23 @@ pub fn scsi_name(key: u8) -> String {
     if key < 16 { key.to_string() } else { format!("{}:{}", key / 16, key % 16) }
 }
 
-/// Choices reflect the boards actually fitted by machine constructors. The O2
-/// has a fixed GBE display; its shared board field is only a placeholder.
-pub fn board_supported(board: GraphicsBoard, profile: MachineProfile) -> bool {
-    board.supports(profile)
-        && (profile != MachineProfile::O2Ip32 || board == GraphicsBoard::Newport)
-        && (profile != MachineProfile::Onyx2Ip27 || board != GraphicsBoard::Ir3)
+/// The picker's choices: each board the graphics slot takes (an IR2 with one or two raster managers), then none, which the
+/// Onyx 3000 refuses.
+pub fn board_choices(profile: MachineProfile) -> Vec<Option<BoardConfig>> {
+    let boards = profile.graphics_boards();
+    let pipes = |m: GraphicsBoard| 1..=if matches!(m, GraphicsBoard::Ir2 | GraphicsBoard::Ir2e) { 2 } else { 1 };
+    let each = boards.iter().flat_map(|&m| pipes(m).map(move |raster_managers| BoardConfig { model: m, raster_managers, ..Default::default() }));
+    each.map(Some).chain((!boards.is_empty() && profile != MachineProfile::Onyx3000Ip35).then_some(None)).collect()
+}
+
+pub fn board_label(board: &Option<BoardConfig>) -> String {
+    board.as_ref().map_or_else(|| "None".into(), BoardConfig::label)
+}
+
+/// Where `board` is among `choices`: the same model and raster managers.
+pub fn board_position(choices: &[Option<BoardConfig>], board: &Option<BoardConfig>) -> usize {
+    let key = |b: &Option<BoardConfig>| b.as_ref().map(|b| (b.model, b.raster_managers));
+    choices.iter().position(|c| key(c) == key(board)).unwrap_or(0)
 }
 
 /// Refit hardware when the user explicitly changes profiles from `from`. Do
@@ -89,41 +118,36 @@ pub fn switch_profile(cfg: &mut MachineConfig, from: MachineProfile) {
     cfg.clock.fixed_mhz = None;
     cfg.banks = distribute_ram(crate::model::ram::ram_presets(p)[0], p);
     cfg.banks_set = true;
-    cfg.graphics.board = Some(if p.ip28() {
-        GraphicsBoard::SolidImpact
-    } else {
-        GraphicsBoard::default_for(p)
-    });
+    cfg.devices.retain(|d| !d.names_graphics(p));
+    if p.ip28() {
+        cfg.set_graphics(Some(BoardConfig::new(GraphicsBoard::SolidImpact)));
+    }
     // `compile = "sync"` needs one CPU; the new machine may start with more.
     if cfg.machine.cpus() > 1 {
         cfg.jitv2.compile = JitCompile::Async;
     }
-    cfg.graphics.resolution = Default::default();
     cfg.octane.graphics = None;
     // SN0 rejects another product's private table, even when it is inactive.
     cfg.origin200 = Default::default();
     cfg.origin2000 = Default::default();
     cfg.onyx2 = Default::default();
     rehome_disks(cfg, from);
-    // Cards need a GIO slot; a second head also needs a Newport board.
-    if !mc_machine(p) || cfg.graphics_board() != GraphicsBoard::Newport {
-        cfg.set_device("newport", false);
+    // Cards need a GIO slot, and a second head a board that takes one.
+    if !p.second_newport_beside(cfg.graphics_board()) {
+        cfg.set_dual_head(false);
     }
     // What `MachineConfig::validate` refuses on the new machine, and the
     // Advanced tab no longer shows for it.
     if !matches!(p, MachineProfile::FuelIp34 | MachineProfile::TezroIp53) {
         cfg.machine.emu_id = 0;
     }
-    if mc_machine(p) && cfg.network.mode == NetMode::Off {
-        cfg.network.mode = NetMode::Nat;
+    if mc_machine(p) && ethernet(cfg).mode == NetMode::Off {
+        cfg.set_net(NetMode::Nat, None);
     }
-    // The console's own channel is logged by `serial_log`.
-    if matches!(p, MachineProfile::OctaneIp30 | MachineProfile::O2Ip32) {
-        cfg.serial_log_a = None;
-    }
-    if mc_machine(p) {
-        cfg.serial_log_b = None;
-    }
+    // A serial entry stays only where the new machine has its port.
+    let ports: Vec<String> = iris::dev::serial_dev::ports(p).iter().map(|port| format!("serial{}", port.0)).collect();
+    cfg.devices.retain(|d| !matches!(d.device, DeviceModel::Serial(_)) || d.at.as_ref().is_some_and(|at| ports.contains(at)));
+    cfg.machine.console = None;
 }
 
 /// Whether a Fibre Channel adapter goes in one of the machine's PCI slots: not
@@ -225,6 +249,17 @@ mod tests {
     use iris::devices::ConfiguredDevice;
     use iris::topology::scsi_buses;
 
+    /// Choosing Stream writes an entry with no peer yet; the mode must read back as Stream so the peer can be typed.
+    #[test]
+    fn stream_with_no_peer_yet_reads_as_stream() {
+        let mut cfg = MachineConfig::default();
+        cfg.set_net(NetMode::Stream, None);
+        assert_eq!(ethernet(&cfg).mode, NetMode::Stream);
+        cfg.set_net(NetMode::Stream, Some("tcp:127.0.0.1:"));
+        assert_eq!(ethernet(&cfg).mode, NetMode::Stream);
+        assert!(cfg.validate().is_err(), "validate reports the peer");
+    }
+
     fn switch(cfg: &mut MachineConfig, to: MachineProfile) {
         let from = cfg.machine.profile;
         cfg.machine.profile = to;
@@ -274,18 +309,16 @@ mod tests {
                         cfg.devices.push(ConfiguredDevice { at: None, ..ConfiguredDevice::new("", DeviceModel::XioBoard(Kind::Cage)) });
                         cfg.devices.push(nvme());
                         cfg.devices.push(ConfiguredDevice { name: Some("fibre_channel".into()), at: None, ..ConfiguredDevice::new("", DeviceModel::Qla2200) });
-                        cfg.serial_log_b = Some("b.log".into());
                         cfg.set_disk(iris::config::scsi_slot(1, 12), ScsiDeviceConfig { path: "w.raw".into(), ..Default::default() });
                     }
                     MachineProfile::TezroIp53 => {
                         cfg.machine.emu_id = 7;
                         cfg.machine.cpus = Some(1);
                         cfg.jitv2.compile = JitCompile::Sync;
-                        cfg.network.mode = NetMode::Off;
+                        cfg.set_net(NetMode::Off, None);
                     }
                     _ => {
                         cfg.devices.push(nvme());
-                        cfg.serial_log_b = Some("b.log".into());
                     }
                 }
                 cfg.validate().unwrap_or_else(|e| panic!("populated {from:?}: {e}"));
@@ -331,14 +364,14 @@ mod tests {
         switch(&mut cfg, MachineProfile::OctaneIp30);
         cfg.devices.push(ConfiguredDevice { name: Some("cage".into()), ..ConfiguredDevice::new("shoebox", DeviceModel::XioBoard(Kind::Cage)) });
         cfg.devices.push(ConfiguredDevice { name: Some("fibre_channel".into()), ..ConfiguredDevice::new("cage/pci0", DeviceModel::Qla2200) });
-        cfg.devices.push(ConfiguredDevice::new("fibre_channel/l7", DeviceModel::Scsi(ScsiDeviceConfig { path: "fc.raw".into(), ..Default::default() })));
+        cfg.devices.push(ConfiguredDevice::new("fibre_channel/loop7", DeviceModel::Scsi(ScsiDeviceConfig { path: "fc.raw".into(), ..Default::default() })));
         assert_eq!(cfg.loop_disks().iter().map(|d| d.0).collect::<Vec<_>>(), [7]);
         for to in [MachineProfile::Origin3200Ip35, MachineProfile::Onyx3000Ip35] {
             let mut moved = cfg.clone();
             switch(&mut moved, to);
             moved.validate().unwrap();
             let kept = moved.devices.iter().filter(|d| d.device.scsi().is_some());
-            assert_eq!(kept.map(|d| d.at.clone()).collect::<Vec<_>>(), [Some("xio15/pci0/1/l7".to_string())]);
+            assert_eq!(kept.map(|d| d.at.clone()).collect::<Vec<_>>(), [Some("xio15/pci0/1/loop7".to_string())]);
             assert!(!moved.has_device("qla2200"));
         }
         switch(&mut cfg, MachineProfile::IndyIp24);

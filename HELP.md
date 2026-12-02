@@ -27,7 +27,7 @@ package: vendor the dependencies and set `LIBCHDMAN_FORCE_SOURCE=1`, as
 Connect the monitor console (a second terminal):
 You have monitor console in the terminal or you can open extra ones telnetting to 127.0.0.1:8888
 
-Serial ports are on ports 8880 and 8881 (connect to 8881 for IRIX serial term); `serial_port_a` / `serial_port_b` change them
+Serial ports are on ports 8880 and 8881 (connect to 8881 for IRIX serial term); a `serial` device changes them (see [Serial ports](#serial-ports))
 
 `iris.toml` in the repository root is a fully commented example configuration;
 `iris-irix53.toml` and `iris-irix65.toml` are templates for installing each
@@ -160,13 +160,15 @@ Indigo2 keeps it in a serial EEPROM. A fresh or blank `nvram.bin` has no
 address, which prevents networking from working.
 
 **You usually don't have to do anything.** Before boot, IRIS writes a MAC into
-a blank `eaddr` slot: `[network] mac` from `iris.toml` if you set one, otherwise
+a blank `eaddr` slot: the `mac` of the `net` device from `iris.toml` if you set one, otherwise
 `08:00:69:12:34:56`. It never overwrites an address that is already there.
 iris-gui does the same and offers a guided prompt. Set one yourself when you run
 more than one emulated machine on the same network:
 
 ```toml
-[network]
+[[devices]]
+type = "net"
+at = "ethernet"
 mac = "08:00:69:de:ad:01"
 ```
 
@@ -519,35 +521,65 @@ seeq status          # Ethernet MAC / DMA state
 The Z85C30 SCC provides two RS-232 serial channels, both exposed as TCP
 sockets on localhost.  Connect with `telnet`, `nc`, or any raw TCP client.
 
-| TCP port | SCC channel | IRIX device  | Physical connector |
-|----------|-------------|------------- |--------------------|
-| `8880`   | Channel A   | `/dev/ttyd2` | DB-9 RS-232 port (rear panel) |
-| `8881`   | Channel B   | `/dev/ttyd1` | Mini-DIN serial / console fallback |
+| TCP port | Port      | SCC channel | Physical connector |
+|----------|-----------|-------------|--------------------|
+| `8880`   | `serial2` | Channel A   | DB-9 RS-232 port (rear panel) |
+| `8881`   | `serial1` | Channel B   | Mini-DIN serial / console fallback |
 
-`/dev/ttyd1` is the Indy's primary serial console.  If the PROM `console`
+`serial1` is the Indy's primary serial console.  If the PROM `console`
 variable is set to `d` (serial), all PROM and early-boot output goes to
-`/dev/ttyd1` → TCP port **8881**.
+`serial1` → TCP port **8881**.
 
-The ports are the defaults: `serial_port_a` and `serial_port_b` in the config
-(or `--serial-port-a` / `--serial-port-b`) move them, as `monitor_port` moves the
-monitor, so that two iris processes can run at once. Under `--ci` no serial
-port is served on TCP, so several `--ci` instances coexist.
+Every machine names its serial ports `serialN`, N the number printed beside
+the connector on its case, not IRIX's `/dev/ttydN`: IRIX numbers ports per
+install, in the order it first sees them, so the same machine can show
+`ttyd1`/`ttyd2` on one install and `ttyd5`/`ttyd6` on another. Where the case
+prints no number (an I-brick's single SERIAL), the ports are numbered from 1 in
+chip order. The Indy and Indigo2's `serial1` is SCC channel B, which is why it
+listens on 8881; the Onyx2's `serial3` and `serial4` (printed `tty_3` and
+`tty_4`) are its MediaIO card's and have no listener by default. `--list-slots` shows each port and what is attached. The L1 console of
+the Fuel, Tezro, Origin 3200 and Onyx 3000 is not a serial port: `l1_port` and
+`l1_log` set its host end, and `machine.console = "l1"` names it as the console.
 
-Each serial line can also be served on a Unix socket:
-`serial_socket_a` / `serial_socket_b` (or `--serial-socket-a` /
-`--serial-socket-b`). The socket carries raw bytes with no telnet negotiation,
-takes one client at a time. iris removes the socket file when it exits, even
+The ports above are the defaults. A `serial` device at a port replaces them
+with the host ends it names, as `monitor_port` moves the monitor, so that two
+iris processes can run at once:
+
+```toml
+[[devices]]
+type = "serial"
+at = "serial2"
+backend = ["tcp:8890", "unix:/run/tty2.sock", "log:tty2.log"]
+```
+
+`backend` is one string or a list, each `KIND:ARGUMENT`: `tcp:PORT` serves the
+line on 127.0.0.1 in telnet character mode (0 takes any free port),
+`unix:PATH` on a Unix socket, `log:PATH` writes a transcript. A device with no
+`backend` leaves the port unplugged. On the command line the same entry is
+`--device serial@serial2,backend=tcp:8890`, with `backend=` repeated for each
+end. The Unix socket carries raw bytes with no telnet negotiation, takes one
+client at a time. iris removes the socket file when it exits, even
 through power-off, `quit` or a signal; after a crash the next start replaces
 the leftover, and it refuses a file that is not a socket. The guest never
 waits for a client: each TCP or socket client keeps up to 1 MiB it has not
 read, and past that loses the oldest output (a TCP client is told how many
-bytes went; `serial status` or `com0 status` counts them). `serial_log`
-writes the console's transcript and `serial_log_a` / `serial_log_b` the other
-line's (the Indy and Indigo2 console is channel B, the Octane's and O2's
-channel A). A log that already exists is added to; `serial_log_overwrite =
+bytes went; `serial status` or `com0 status` counts them). `machine.console`
+names the port that serves `--ci` and `serial_log` (`serial1`, `serial2`, or `l1`
+where there is one; default the machine's own); `serial_log` writes its
+transcript and a port's own `log:` end the other ports'. A log that already exists is added to; `serial_log_overwrite =
 true` (`--serial-log-overwrite`) starts every serial log afresh each run
-instead. With `ci`, a console that has a socket still feeds the control
-socket's `serial-read` and `wait-serial`, and either side may type.
+instead. Under `--ci` the console is the control socket's buffer instead of a
+TCP listener, and every other port's default end takes any free port, so parallel
+`--ci` runs on one host never collide; the startup line `iris: MACHINE serial port
+PATH on 127.0.0.1:PORT` and the monitor's `ports` give it. A port a `serial`
+device names keeps the port it asks for. With a `unix:` end the console still
+feeds the control socket's `serial-read` and `wait-serial`, and either side may type.
+
+The older `serial_port_a`/`_b`, `serial_socket_a`/`_b` and `serial_log_a`/`_b` keys,
+`[o2] serial_port` and the matching `--serial-*` options still load: each becomes an
+end of the `serial` entry at its channel's port (A is `serial2` on the Indy and Indigo2,
+`serial1` elsewhere), and `--config-dump` writes the entry. `serial_port_c`/`_d` have no
+port to attach to and are refused.
 
 ```bash
 socat - UNIX-CONNECT:/tmp/octane-console.sock
@@ -563,18 +595,18 @@ through. Each is a `[[devices]]` entry at the port:
 ```toml
 [[devices]]
 type = "hostserial"
-at = "serial2"          # IRIX's /dev/ttyd2
+at = "serial2"          # the number on the case
 path = "/dev/ttyUSB0"
 ```
 
-`at` names the port the way IRIX does: `serialN` is `/dev/ttydN`, and a
-serial device always names its port. Most machines have `serial1` and
+`at` names the port by the number on the case, and a serial device always
+names its port. Most machines have `serial1` and
 `serial2`; on the Indy and Indigo2, `serial1` is SCC channel B, the console,
-and `serial2` channel A. The Tezro's are `serial3` and `serial4`, the IOC4's
-first two ports (its `ttyd1` is the L1 console, and IRIX makes no devices for
-the IOC4's other two ports). `iris --list-slots` shows them. A port with a
-device serves no TCP or Unix socket; its serial log, if set, still records
-what the guest sends.
+and `serial2` channel A. The Tezro's DB9s are labelled 1 and 2, so `serial1`
+and `serial2`: the IOC4's first two ports (the L1 console is its own CONSOLE
+connector, and the IOC4's other two ports have no connector). `iris --list-slots` shows them, and `devices` in the monitor shows what each is connected to. A port with one of
+these devices serves no TCP or Unix socket; the console's `serial_log`, if set,
+still records what the guest sends.
 
 `hostserial` passes a host serial port through. The host port follows the
 guest: the rate, data bits, parity and stop bits the guest's driver
@@ -598,17 +630,18 @@ hardware at all:
 ```toml
 [[devices]]
 type = "midi_synth"
-at = "serial3"          # IRIX's /dev/ttyd3 (the Tezro's first IOC4 port)
+at = "serial1"          # the Tezro's first DB9
 path = "GeneralUser-GS.sf2"
 gain = 2.0              # optional
+backend = "null"        # optional: default, pulse, wasapi, coreaudio, null or file:PATH
 ```
 
 `gain` sets how loud the synth plays (`gain = 2.0` is twice as loud). The
 default is the synth's own level, which leaves room for a whole General MIDI
 song: a single line of notes sounds quiet at it, and a loud song with a high
 gain clips. The synth plays as an output stream of its own, beside the
-machine's sound; when `[audio] file` records the machine to a WAV, the synth
-writes its own file beside it (`out.wav` and `out-midi.wav`). It plays
+machine's sound, and its `backend` is its own: the machine's `audio` entry does not touch it. With a
+`file:` backend it writes a WAV beside the name given (`out.wav` and `out-midi.wav`). It plays
 channel messages and resets on GM System On, GS Reset and System Reset; it
 sends nothing back. `no_audio` mutes it.
 
@@ -621,14 +654,15 @@ guest's MIDI in and out. A host serial port with a MIDI interface on it
 
 In the guest, start MIDI on the port as on the real machine, from the
 System Manager's serial device panel or with `startmidi`; a plain RS-232
-port needs `-p rs232` (`startmidi -n synth -d /dev/ttyd3 -p rs232`), and the
+port needs `-p rs232` (`startmidi -n synth -d /dev/ttyd3 -p rs232`, with the `ttydN` IRIX
+made for that port on the install), and the
 interface then shows in `startmidi`'s list for MIDI programs to use.
-`serial` in the monitor counts the messages and notes the synth has played.
+`devices` in the monitor counts the messages and notes the synth has played.
 
 ### Connect to a serial port
 
 ```bash
-# Attach to serial port 1 (ttyd1) in a separate terminal
+# Attach to serial1 in a separate terminal
 telnet 127.0.0.1 8881
 
 # Or with nc (avoids Telnet escape-sequence overhead)
@@ -742,8 +776,8 @@ WireGuard) instead of relying on it.
 
 It works with every graphics board through the common display interface, with
 the normal window open or under `--ci` with no window. A graphics board must be
-fitted and producing frames: a serial-only machine, or an Indy or Indigo2
-whose Newport `--headless` removed, has no screen to serve. The window, the
+fitted and producing frames: a machine with a `none` entry at `graphics` has no
+screen to serve. The window, the
 monitor and any number of viewers can type and click at the same time (up to eight VNC clients).
 Library frontends stop their owned VNC server before replacing a machine; this
 disconnects active viewers, including incomplete handshakes, and releases the port.
@@ -788,6 +822,44 @@ one is an error). All paths are relative to that directory. Unknown keys are a
 hard parse error, so a misplaced setting is reported instead of silently
 ignored. The checked-in `iris.toml` is a commented example of everything in this section.
 
+To get a short file for a machine you have set up, run it with the options you want and add
+`--config-show` (print it) or `--config-dump FILE` (write a new file; an existing one is never
+replaced). The file holds only what differs from the machine's defaults, with each device at the
+slot it took. It is not validated, so run `--validate` on the result. Example: `iris --machine octane_ip30 --device hostserial@serial1,path=/dev/ttyUSB0 --config-dump octane.toml`.
+In the monitor, `config show` and `config dump PATH` do the same for the running machine.
+
+### Building a configuration in the terminal
+
+`iris --tui` opens a configuration builder in the terminal. It starts in a file browser over the `.toml` files of
+the current directory; `iris --tui --config FILE` opens `FILE` straight away, or starts a new one there when it does
+not exist. Where the current directory has no `iris.toml`, as on a first run, it asks which machine to build and
+asks for a file name on the first save.
+
+- **Files.** Enter opens a file or a directory, Backspace goes up, `n` makes a new file after asking which machine it
+  is for. A file written in older spellings is converted as it is read, and the builder lists the keys it converted.
+  A file iris cannot read shows iris's reason; `e` opens its text in your editor to fix it.
+- **Slots.** The machine's slots as a tree, with what is in each: the file's own entries in yellow, the machine's
+  defaults dimmed, and what an empty slot takes. Enter on an empty slot offers the device types that fit it; Enter on a
+  device edits its entry (a default becomes an entry of the file). `d` removes an entry, or leaves a default's slot
+  empty. An entry that finds no slot, after a change of machine for instance, is listed in red at the end.
+- **Entries.** A form with the device's type, then the type's keys. Enter on a line with a few values (the type, a
+  graphics board's model, true or false) lists them, with typing a value of your own last; ←/→ steps through them.
+  Changing the type keeps the entry's name, slot and the keys both types take. A value is TOML when it reads as TOML,
+  else a string, so a path needs no quotes; `b` picks a file for a path. An entry iris could not place is refused
+  with the reason.
+- **Checks.** Under the tree, what a run would stop at (missing disk images, ports in use) and its warnings, kept up to
+  date as you edit.
+- `m` opens the machine settings: the machine, its processor, the processors on each board and the node boards where
+  the machine can have several, the cache model, `cpu_mhz` (the clock IRIX reports, which sets `[clock] fixed_mhz`
+  to half of it), the clock multiplier an R4400 or R5000 reports (`[machine] clock_multiplier`), and the PRId and FPU id the processor reports (`[machine] prid` and `fpu_prid`). A setting the
+  machine does not take is refused with the reason. `e` edits the whole file as text in `$VISUAL` or `$EDITOR`.
+- `s` saves, `S` saves under another name. A save writes the current spellings and only what differs from the
+  machine's defaults; comments are not kept, so the first save over a file keeps the original as `FILE.bak`.
+- `r` runs. Paths in a configuration are relative to the directory iris runs from, so choose it: the current
+  directory, the file's directory or the iris checkout above them. The builder offers to save first and shows what
+  the run would stop at, then closes; the machine starts as it would from the file, and the terminal becomes the
+  monitor console.
+
 ```toml
 # ── Top-level scalars (must come before any [section]) ───────────────────────
 
@@ -800,7 +872,7 @@ nveeprom = "nveeprom.bin"   # 93CS56 NVRAM EEPROM file (Indigo2 only)
 banks = [128, 128, 0, 0]
 
 scale = 1                   # window scale, kept across guest mode changes; --2x overrides
-headless = false            # no window; drops Newport, the O2 boots on its serial console (audio unaffected)
+headless = false            # no window, no keyboard; hardware otherwise unchanged (audio unaffected)
 no_audio = false            # no sound device output (graphics unaffected)
 lock_aspect_ratio = true    # false = free resize with letterboxing
 vsync = false               # true = wait for the host monitor's vertical sync
@@ -812,13 +884,12 @@ scsi_deferred_int = true        # needed by OpenBSD/NetBSD; see --no-scsi-deferr
 
 # gdb_port = 1234               # GDB RSP stub
 # monitor_port = 8888           # monitor console; give each iris run at once its own
-# serial_port_a = 8880          # serial channel A (ttyd2); likewise
-# serial_port_b = 8881          # serial channel B (ttyd1, the console); likewise
+# [[devices]] type = "serial" at = "serial2" backend = "tcp:8880"   # a serial port's host ends (see Serial ports)
 # keyboard = "ansi"             # host keyboard shape: "ansi", "iso" or "jis" (see Keyboard)
 # ci = false                    # CI control socket (see STORAGE.md)
 # ci_socket = "/tmp/iris.sock"  # default: iris.sock in $TMPDIR, else /tmp; Windows: "127.0.0.1:19851"
 # ci_display = false
-# serial_log = "ttyd1.log"
+# serial_log = "serial1.log"
 # serial_log_overwrite = false  # true: start the serial logs over each run instead of adding to them
 
 # Bare-metal testing (cpu-tests/, bench/)
@@ -839,14 +910,9 @@ cpu     = "r4400"           # unset: the machine's first. Indy, IP22: r4400/r500
 # cpus  = 2                 # per node board. Octane: 1 or 2 (docs/octane-ip30-multiprocessor.md); Tezro: 1, 2 or 4 (default 4);
                             # Origin 3200, Onyx 3000: 1, 2 or 4 on each C-brick; Origin 200/2000, Onyx2: 1 or 2 on each node board
 
+# The graphics board is a [[devices]] entry (below). [graphics] holds how the host draws it.
 [graphics]
-board      = "newport"      # Indy, Indigo2: "newport", "xz", "solidimpact" ("impact:solid"), "highimpact" ("impact:high"), "maximpact" ("impact:max"); "elan", "extreme" on IP22 only (an Indy's "xz" has the Elan's 4 GE7s)
-                            # Octane: IMPACT (default solidimpact), "v6", "v8", "v10", "v12" ("vpro:v12" and so on; need IRIX 6.5.10 or later installed with the VPro driver, and PROM 4.0, or 4.5 for the V10 and V12) or "none"
-                            # Onyx2: "ir2", "ir2:2rm", "ir2e", "ir2e:2rm" or "none" (default); Onyx 3000: "ir3" (default) or "v12"
-                            # Fuel: "v10", "v12" or "none" (default); Tezro: "v12" or "none" (default); Origin 200/2000/3200: "none"
-heads      = 1              # 2 = dual-head Newport (second REX3 in GIO slot 0; turns the Ultra64 board off)
-resolution = "guest"        # or "1024x768", "1280x960", "1280x1024"
-# threads  = 2              # VPro: fragment pipeline workers (more on a host with cores to spare)
+# threads  = 2              # VPro, InfiniteReality: fragment pipeline workers (more on a host with cores to spare)
 # tile     = 32             # VPro: screen tile size, a power of two from 8 to 256
 # raster   = "cpu"          # VPro, IMPACT, Newport: "wgpu" draws on the host GPU (needs the wgpu feature)
 # newport_mode = "direct"   # Newport wgpu only: "direct" or explicit slow "readback" compatibility
@@ -866,8 +932,9 @@ resolution = "guest"        # or "1024x768", "1280x960", "1280x1024"
 # `at` is a slot: scsi0/t1 is target 1 of the first SCSI controller, scsi1/t4 target 4
 # of the second (the Indigo2 and O2 have two), gio0 a GIO slot, or a full path such as
 # xio15/pci0/0/t1. Left out, a device takes the first free slot that fits, in file
-# order. `iris --list-slots` prints every slot on the machine, its aliases, what is in it and
-# what it takes. Valid targets: 1–7 (1–15 on the Octane); the controller is target 0.
+# order. `iris --list-slots` prints the machine's slots as a tree with their aliases, what is in
+# each and what it takes; the monitor's `devices` prints the same tree with the serial ports' host ends.
+# Valid targets: 1–7 (1–15 on the Octane); the controller is target 0.
 [[devices]]
 type    = "hdd"
 at      = "scsi0/t1"
@@ -902,11 +969,14 @@ path  = "cdrom4.iso"
 
 # ── Networking ───────────────────────────────────────────────────────────────
 
-[network]
-mode = "nat"                # or "pcap" (--features pcap), "stream" or "off"
-# pcap_interface = "1"      # index, name, or '\Device\NPF_{...}' on Windows
-# nfs_pcap_ip = "192.168.1.250"   # PCAP only: LAN IP the NFS server answers on
+# [[devices]]               # the Ethernet's host end; none is NAT
+# type = "net"
+# at = "ethernet"
+# backend = "nat"           # or "pcap:1" (--features pcap) or "stream:tcp:IP:PORT"; type = "none" unplugs
 # mac = "08:00:69:12:34:56" # ec0 MAC, injected into blank NVRAM before boot
+
+[network]
+# nfs_pcap_ip = "192.168.1.250"   # PCAP only: LAN IP the NFS server answers on
 # tftp_dir = "tftpboot"     # serve read-only over TFTP at the gateway
 # rsh_dir = "shared"        # `rsh <gateway> cat|ls|echo|pwd` on this dir, read-only
 
@@ -922,17 +992,19 @@ mode = "nat"                # or "pcap" (--features pcap), "stream" or "off"
 
 # ── Devices ──────────────────────────────────────────────────────────────────
 
-[vino]                      # IndyCam video-in
-source       = "off"        # "off" (default) | "test_pattern" | "black" | "camera"
-standard     = "ntsc"       # or "pal"
-camera_index = 0            # host camera, source = "camera" only
+# [[devices]]               # the Indy's IndyCam; no entry, no camera
+# type     = "camera"
+# at       = "video"
+# backend  = "webcam:0"     # host camera N, or "test_pattern" or "black"
+# standard = "ntsc"         # or "pal"
 
-[audio]
-# host = "default"          # or "pulse", "wasapi", "coreaudio", "null" (discard)
-prebuf_ms = 20              # sound held before playing: the margin against a late guest, and the latency added
+# [[devices]]               # host sound; no entry plays to the host, type = "none" discards it
+# type       = "audio"
+# at         = "audio"      # an ICE1724 card's is CARD/audio
+# backend    = "default"    # or "pulse", "wasapi", "coreaudio", "null" (discard), "file:out.wav"
+# prebuf_ms  = 20           # sound held before playing: the margin against a late guest, and the latency added
 # latency_ms = 20           # what the host's device buffers; unset: its low-latency default
-# channels = 2              # speakers for the Tezro's multichannel card: 2, 4, 6 or 8
-# file = "out.wav"          # play into a WAV file instead of a sound card
+# channels   = 2            # speakers for the Tezro's multichannel card: 2, 4, 6 or 8
 # input_file = "mic.pcm"    # HAL2 input file or Unix FIFO, raw stereo s16le at the guest ADC rate
 
 # Cards go in the same list. Left without `at`, a virtio device takes a spare slot the
@@ -952,8 +1024,28 @@ prebuf_ms = 20              # sound held before playing: the margin against a la
 # What one machine has beyond these keys also goes in [machine] and is described in
 # its guide in docs/: for example nodes = 2 (C-bricks or node boards), flash, console
 # and usb_input = true (the Fuel's USB keyboard and mouse).
-# The graphics board's slot is a device too: type = "graphics" and `at` (xio11, node1/xio8 on the Onyx 3000);
-# left out, the machine places it. Which board it is stays [graphics] board.
+
+# The graphics board is a device too. Its type is its family and `model` picks the board in it:
+#   newport  (no model; `resolution` = "1024x768", "1280x960" or "1280x1024" forces a video mode, default "guest")
+#   express  model = "xz" (Indy XZ, or early Indigo2 XZ), "elan" (late Indigo2 XZ, GR3-Elan) or "extreme"
+#            (elan and extreme: Indigo2 only; an Indy's xz has the Elan's 4 GE7s)
+#   impact   model = "solid", "high" or "max"    ("solidimpact" and so on also work)
+#   vpro     model = "v6", "v8", "v10" or "v12"  (need IRIX 6.5.10 or later with the VPro driver, and PROM 4.0, or 4.5 for the V10 and V12)
+#   kona     model = "ir2", "ir2e" or "ir3"; raster_managers = 1 or 2; flash = "pipe.flash" keeps the pipe's flash EEPROM
+# With no `at`, or `at = "graphics"`, the entry replaces the machine's own board (Indy, Indigo2: newport;
+# Octane: impact solid; Onyx 3000: kona ir3; none on the others). An entry at another slot adds to it.
+# `type = "none"` at the graphics slot leaves it empty: the Octane, Fuel, Tezro and Onyx2 then run on the serial console.
+# An Octane takes a second board of any family in any XIO slot, such as a vpro at slot_cd (SGI's Dual Head module) beside the first in slot_ab,
+# or an impact at slot_b beside the first in slot_a.
+# [[devices]]
+# type  = "vpro"
+# model = "v12"
+# [[devices]]                # no graphics board
+# type = "none"
+# at   = "graphics"
+# [[devices]]                # dual-head Indy: a second Newport in GIO slot 0 (turns the Ultra64 board off)
+# type = "newport"
+# at   = "gio0"
 
 # ── Host tuning and debugging ────────────────────────────────────────────────
 
@@ -973,7 +1065,7 @@ cache = false               # reuse compiled pages across runs (opt-in)
 [debug]
 no_idle = false             # disable idle park (idle-pause builds); IRIS_NO_IDLE
 gui_gl_capture = false      # iris-gui GL capture path; IRIS_GUI_GL
-# debug_log = "scsi,net"    # devlog module spec; IRIS_DEBUG_LOG
+# log = "scsi,l1d.*,-l1d.hit"  # trace points to turn on at startup, as for the monitor's log
 ```
 
 The SGIEmu optimizations are off by default. Set `[perf] sgiemu_optimizations = true`
@@ -1014,14 +1106,34 @@ IRIX look for devices on it only at targets 1–3. Put a CD-ROM, and any fourth
 disk, on the external bus: `scsi1/t4`. iris warns at start-up about a device it
 will never find.
 
+### Graphics boards
+
+The graphics board is a `[[devices]]` entry (or `--device`), as in the configuration above. These older
+spellings still load: iris reads each as the entry in the right column, says so in one line (see [Old keys](#old-keys)),
+and iris-gui writes the new form when it saves. They will be removed in a later release.
+
+| Before | Now |
+|---|---|
+| `[graphics] board = "newport"` (or `"xl"`) | `type = "newport"` |
+| `board = "xz"`, `"elan"`, `"extreme"` (or `gr2_xz` and so on) | `type = "express"`, `model = "xz"`, `"elan"`, `"extreme"` |
+| `board = "solidimpact"` (or `"impact:solid"`), `"highimpact"`, `"maximpact"` | `type = "impact"`, `model = "solid"`, `"high"`, `"max"` |
+| `board = "v12"` (or `"vpro:v12"`), `"v6"`, `"v8"`, `"v10"` | `type = "vpro"`, `model = "v12"` and so on |
+| `board = "ir2"`, `"ir2:2rm"` (or `"ir2x2"`), `"ir2e"`, `"ir2e:2rm"`, `"ir3"` | `type = "kona"`, `model = "ir2"`, `"ir2e"`, `"ir3"`, with `raster_managers = 2` for the `:2rm` boards |
+| `board = "none"` | `type = "none"`, `at = "graphics"` |
+| `heads = 2` | a second `type = "newport"` entry, `at = "gio0"` |
+| `resolution`, `flash` | the same keys on the `newport` and `kona` entry |
+| `--graphics v12`, `--board`, `--graphics-board` | `--device vpro@graphics,model=v12` |
+
 ### Old keys
 
-The keys iris wrote before `[[devices]]` still load, with a warning that says
-what each became, and will be removed in a later release. `[scsi.N]` tables
+The keys iris wrote before `[[devices]]` still load, and will be removed in a later
+release. A run that reads any prints one line naming them; `iris --config old.toml
+--config-dump new.toml` writes the file in the current form. `[scsi.N]` tables
 (`[scsi.17]` is target 1 of `scsi1`), `controller`, `kind` and `cdrom` in them,
 `[ultra64]`, `[virtio_serial]` and `[virtio_9p]` with their `slot`,
-`graphics.heads = 2` and `test_device` become `[[devices]]` entries; the
-command-line `--scsi1`, `--cdrom4` and `--test-device` and their relatives
+`test_device`, `[impact] gfx` and the `[graphics]` board keys ([Graphics boards](#graphics-boards))
+become `[[devices]]` entries; the
+command-line `--scsi1`, `--cdrom4`, `--test-device` and `--graphics` and their relatives
 become `--device` overrides. Snapshots from before this change are refused.
 
 `[nvme]`, `[[xio_board]]`, `[fibre_channel]`, `[machine] audio_card`, the `audio`
@@ -1044,11 +1156,11 @@ as they do in a run.
 
 It checks that the file parses and has no unknown keys; that the settings agree
 (`machine.profile` with its processor, count, banks, graphics board and SCSI
-IDs, and the Unix serial sockets); that the PROM, every disk and CD image, the
+IDs); that the PROM, every disk and CD image, the
 `load_elf` file and the NFS, TFTP and rsh directories exist; that the directories
-for the serial logs, serial sockets and scratch volumes exist; and that
-`serial_port_a`, `serial_port_b`, `monitor_port` and `gdb_port` are different
-ports. Whether a port is free, or a file is a valid image, is only known when a
+for the serial logs, serial sockets and scratch volumes exist; and that the
+serial ports' TCP ports, `monitor_port` and `gdb_port` are different, and no
+two serial lines share a socket. Whether a port is free, or a file is a valid image, is only known when a
 machine starts.
 
 ---
@@ -1068,8 +1180,6 @@ Configuration
   --nveeprom <FILE>           Indigo2 NVRAM EEPROM file (default: nveeprom.bin)
   --machine <NAME>            Machine to emulate (a [machine] profile name); `help` lists them
   --ip22                      Same as --machine indigo2_ip22
-  --graphics <BOARD>          newport, xz, extreme, solidimpact, highimpact, maximpact, v6, v8, v10, v12,
-                              ir2, ir2:2rm, ir2e, ir2e:2rm, ir3 or none, as the machine allows
   --cpu <MODEL>               A family (r4400, r5000, r10000, r12000, r14000, r16000) or a part
                               (r14000_600), as the machine allows; default the machine's first
   --cache <MODEL>             CPU cache model: auto (default), full or shadow (R10000 family: always shadow)
@@ -1078,8 +1188,11 @@ Configuration
 
 Storage
   --device <SPEC>             Place a device: [NAME:]TYPE[@SLOT][,KEY=VALUE]..., as a [[devices]]
-                              entry (hdd@scsi0/t1,path=irix65.raw). A named one replaces the file's
-  --list-slots                Print every slot on the machine, what is in it and what it takes
+                              entry (hdd@scsi0/t1,path=irix65.raw, vpro@graphics,model=v12). One with the
+                              name or the slot of the file's replaces it; `none@graphics` leaves the graphics slot empty
+  --list-slots                Print the machine's slots as a tree, what is in each and where it came from
+  --config-show               Print the config as an iris.toml holding only what differs from the machine's defaults, then exit (not validated)
+  --config-dump <FILE>        Write that iris.toml to FILE (which must not exist), then exit (not validated)
   --no-write-cache            Turn every hard disk's and the NVMe card's write cache off (write_cache = false): slower, but a host crash loses no completed write
   --no-scsi-deferred-int      Disable deferred SCSI status interrupts
 
@@ -1088,14 +1201,12 @@ Display and audio
   --renderer <RENDERER>       gl (default) or wgpu (builds with the wgpu feature)
   --raster <UNIT>             VPro, IMPACT: cpu (default) or wgpu
   --keyboard <LAYOUT>         Host keyboard: ansi (default), iso or jis
-  --headless                  No window; drops Newport (other boards stay fitted), O2 uses serial
+  --headless                  No window, no keyboard; hardware otherwise unchanged
   --noaudio                   Disable sound device output (graphics unaffected)
-  --audio-host HOST           Host audio: default, pulse, wasapi, coreaudio or null
 
 Networking
   --nat-subnet <CIDR>         NAT subnet, e.g. 192.168.5.0/24
-  --net-mode <MODE>           nat (default), pcap, stream or off
-  --pcap-interface <IFACE>    Host interface to bridge onto (implies pcap)
+  --device net@ethernet,backend=B  The Ethernet's host end: nat (default), pcap:IFACE, stream:tcp:IP:PORT; none@ethernet unplugs it
   --list-net-interfaces       Print bridgeable interfaces and exit
   --nfs-dir <DIR>             Export DIR over the in-process NFS server
   --tftp-dir <DIR>            Serve DIR read-only over TFTP at the gateway
@@ -1113,16 +1224,15 @@ Automation and debugging
   --vnc [ADDR]                VNC server on ADDR (host:port or port; default 127.0.0.1:5900)
   --vnc-password-file <FILE>  Ask VNC viewers for the password in FILE
   --validate                  Check the --config file and exit; 0 if iris would start
-  --serial-port-a <PORT>      Serial channel A TCP port (default 8880)
-  --serial-port-b <PORT>      Serial channel B TCP port (default 8881)
-  --serial-socket-a <PATH>    Also serve channel A on a Unix socket
-  --serial-socket-b <PATH>    Likewise channel B
-  --serial-log-a <FILE>       Log channel A when it is not the console
-  --serial-log-b <FILE>       Likewise channel B
+  --device serial@serial2,backend=tcp:8890   Serve a serial port; repeat backend= for tcp:, unix: and log: ends
   --gdb-port <PORT>           Start the GDB stub
   --jitv2-threads <N>         jitv2 compile-pool threads (default: one per guest CPU, at most 4,
                               capped by the host's usable CPUs)
   --jitv2-compile <MODE>      async (default) or sync (compile on the CPU thread; one CPU only)
+  --log <POINTS>              Turn trace points on from startup, e.g. heart,l1d.*,-l1d.hit (to stderr)
+  --startup <COMMAND>         Run a monitor command once the machine is built, before the CPU
+                              starts, e.g. "rex trace /tmp/rex.txt"; repeatable; replaces
+                              the config's list
   --perfetto <FILE>           Record a Perfetto trace from startup (--features perfetto);
                               --perfetto-cats and --perfetto-clock as for the monitor's perfetto start
   --load-elf <FILE>           Load a static big-endian ELF32 and start at its entry
@@ -1154,7 +1264,8 @@ iris --config /opt/iris/my_machine.toml
 # Headless — no window, suitable for Docker/CI (audio still active)
 iris --headless
 
-# Headless with audio also disabled (lightest possible server mode)
+# Headless with audio also disabled (the graphics board is still fitted;
+# for a machine with none, add `--device none@graphics`)
 iris --headless --noaudio
 
 # Network-boot from the PROM: then `boot -f bootp()/unix` at the PROM monitor

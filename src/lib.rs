@@ -159,9 +159,11 @@ pub mod build_features {
 
 pub mod validate_config;
 pub mod config;
+pub mod backend;
 pub mod devices;
 pub mod slot_path;
 pub mod topology;
+pub mod tree;
 pub mod identity;
 pub mod traits;
 #[macro_use]
@@ -201,6 +203,9 @@ pub mod ip22_bus;
 pub mod monitor;
 pub mod console_edit;
 pub mod locks;
+pub mod host_simd;
+#[cfg(feature = "tui")]
+pub mod tui;
 pub mod sync;
 pub mod net;
 pub mod bench_report;
@@ -224,6 +229,7 @@ pub mod dev;
 pub mod gfifo;
 #[cfg(feature = "wgpu")]
 pub mod wgpu;
+pub mod trace_sink;
 pub mod trace_writer;
 pub mod gfx_display;
 pub mod display;

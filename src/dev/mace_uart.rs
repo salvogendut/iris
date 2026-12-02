@@ -130,14 +130,11 @@ impl MaceUart {
 
     /// Drive the interrupt and the timeout timer from the UART's state.
     pub fn update_irq(&self) {
-        // Under the lock, so an older deadline cannot land after a newer one.
-        let level = {
-            let c = self.core();
-            self.timer.set_due(c.timeout_due());
-            c.irq()
-        };
+        // The line is set under the lock too, so an older level cannot land after a newer one.
+        let c = self.core();
+        self.timer.set_due(c.timeout_due());
         if let Some(l) = self.irq.get() {
-            l.set(level);
+            l.set(c.irq());
         }
     }
 
@@ -329,7 +326,8 @@ pub(crate) mod tests {
         clock.step(due - 1);
         assert!(!probe.level(), "not before the deadline");
         clock.step(1);
-        assert!(probe.level(), "the timer raised the cause");
+        // The host-IO thread may take the expiry first and raise the line just after step returns.
+        assert!(crate::test_board::until(|| probe.level()), "the timer raised the cause");
 
         let held = MaceUart::new(&clock.tm);
         let (probe, line) = LevelProbe::line();
@@ -358,6 +356,18 @@ pub(crate) mod tests {
         host.push_host(b"x");
         assert!(crate::test_board::until(|| u.pending_input() == 1));
         u.stop();
+    }
+
+    /// A read's fall must not be delivered before the host-IO rise it follows.
+    #[test]
+    fn a_fall_does_not_overtake_a_rise_held_in_the_parent() {
+        let u = MaceUart::new(&Arc::new(TimerManager::new()));
+        let (stall, line) = crate::irq::StallingProbe::line();
+        u.connect_irq(line);
+        u.write8(MACE_COM0 as u64 + ((com_reg::IER as u64) << 8) + 7, com_reg::IER_RX);
+        stall.race(|| u.feed(b"x"), || _ = u.read8(MACE_COM0 as u64 + 7));
+        assert_eq!(stall.probe.writes(), [false, true, false]);
+        assert_eq!(stall.probe.level(), u.interrupting());
     }
 
     struct Mace(Arc<MaceUart>);

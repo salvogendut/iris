@@ -311,7 +311,8 @@ fn build_cpu(
     // `[clock] fixed_mhz` overrides the module's Count rate.
     let count_hz = cfg.clock.count_hz(module.part).max(1);
     let cpu = crate::with_cpu!(module.part, true, false, C => {
-        let exec = crate::cpu::build::build_cpu::<C>(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp);
+        let mut exec = crate::cpu::build::build_cpu::<C>(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp);
+        exec.set_ids(cfg.machine.prid, cfg.machine.fpu_prid);
         Arc::new(MipsCpu::new(*exec)) as Arc<dyn CpuDevice>
     });
     physical.connect_cpu(&*cpu, true)?;
@@ -368,13 +369,23 @@ pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>, profile: MachineP
             0 if profile == MachineProfile::Origin2000Ip27 => crate::topology::fixed_slot(s, at, "BaseIO", &[&alias]),
             0 => crate::topology::fixed_slot(s, at, "BaseIO-G", &[&alias]),
             // The Onyx2's graphics slot, the only one of its board classes modelled.
-            _ => crate::topology::open_slot(s, at, if *at == "xio8" { &[DeviceFamily::Gfx] } else { &[] }, &[&alias]),
+            _ if *at == "xio8" && profile == MachineProfile::Onyx2Ip27 => {
+                crate::topology::open_slot(s, at, &[DeviceFamily::Gfx], &[&alias, "graphics"]);
+                crate::topology::boards(s, at, &[crate::config::GraphicsBoard::Ir2, crate::config::GraphicsBoard::Ir2e, crate::config::GraphicsBoard::Ir3], None);
+                crate::topology::sole_board(s, at, "an Onyx2 deskside has one set of graphics slots, and its XIO 4 is the only graphics connection (007-3454-005 p. 8)");
+            }
+            _ => crate::topology::open_slot(s, at, &[], &[&alias]),
         }
     }
     // The BaseIO Bridge's widget: 8 on the Origin 200 and 2000, 15 on the Onyx2's BaseIO-G.
     let widget = if profile == MachineProfile::Onyx2Ip27 { 15 } else { 8 };
     for d in SCSI_DEVICES {
         crate::topology::scsi_bus_slots(s, &format!("xio{widget}/pci0/{d}"), "isp1040", 15);
+    }
+    crate::topology::open_slot(s, &format!("xio{widget}/pci0/2/ethernet"), &[DeviceFamily::Net], &["ethernet"]);
+    // The Onyx2's MediaIO RAD1.
+    if profile == MachineProfile::Onyx2Ip27 {
+        crate::topology::open_slot(s, &format!("xio{widget}/pci0/7/audio"), &[DeviceFamily::Audio], &["audio"]);
     }
 }
 
@@ -410,9 +421,9 @@ pub(crate) fn pci_devices(
     ioc3.connect_superio(pci);
 
     let console = cfg.ci.then(|| Arc::new(CiSerialBackend::new()));
-    let (port_a, port_b) = crate::dev::serial_host::console_backends(cfg, name, ["IOC3 A", "IOC3 B"], console.as_ref())?;
-    ioc3.set_serial_backend(0, port_a);
-    ioc3.set_serial_backend(1, port_b);
+    let serial = |board, n| crate::dev::serial_dev::connect(cfg, name, board, n, console.as_ref(), None);
+    ioc3.set_serial_backend(0, serial("IOC3 A", 1)?);
+    ioc3.set_serial_backend(1, serial("IOC3 B", 2)?);
 
     bridge.register_locks();
     ioc3.register_locks();
@@ -452,7 +463,7 @@ pub(crate) fn pci_devices(
         disc_changer,
         scratch,
         reset,
-        display: None,
+        displays: Vec::new(),
         status: None,
         at_batch: None,
         fasttick: None,

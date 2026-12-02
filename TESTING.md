@@ -244,14 +244,14 @@ A sound card can break anywhere between guest memory and the host's
 speakers, and a CI runner has no speakers. Two backends hear what a card
 sends to the host:
 
-- **`[audio] file`**: the card's host stream played into a WAV file in real
+- **A `file:` audio backend**: the card's host stream played into a WAV file in real
   time, silent where the card was late. It needs no sound card. It goes
   through the stream's prebuffer and rate conversion (no clock following,
   so 48 kHz is copied exactly), but cannot see the host's audio system, its
   sound server or its mixer.
 - **The real device** (Linux): the card plays into the host's default output
   and the test records it back from a loopback. `IRIS_AUDIO_LOOPBACK` names
-  it as `<output host>:<capture source>`: the `[audio] host` the card plays
+  it as `<output host>:<capture source>`: the audio backend the card plays
   through (`default` or `pulse`) and the PulseAudio source that hears the
   default output, recorded with `parec`. With the variable unset these tests
   print `SKIPPED: IRIS_AUDIO_LOOPBACK not set` and pass. With it set, a
@@ -347,6 +347,45 @@ scripts/appimage-file-chooser-test.sh IRIS-gui-linux-arm64-*.AppImage none
 What this proves: the AppImage reaches the portal without any `libdbus` on
 the host, and says so when no chooser exists. What it does not prove:
 the KDE or GNOME backends, Wayland, or x86-64 builds. CI does not run it.
+
+## Will an older version's configuration still load?
+
+`MachineConfig` is both the live schema and the migration target for every
+file any version ever wrote, and it is `deny_unknown_fields`. A key that
+leaves the struct without a replacement therefore turns every older file
+carrying it into a hard parse error, which in the front ends means an empty
+machine library and no way to add one. That has shipped twice: a retired
+`[impact]` section, and a disk's `size_mb: null`, which TOML's value model
+cannot hold at all.
+
+Two things guard it.
+
+**The corpus.** `iris-gui/core/tests/legacy/` holds `gui.json` files as
+shipped versions actually wrote them, and `model::settings`'s tests migrate
+each one. Fixtures are **literal text, never built by serializing today's
+structs** — that is exactly how the `size_mb` lockout got past the suite,
+because the retired `[scsi.N]` tables are a `skip_serializing` field and so
+could never appear in a generated fixture. Add a fixture whenever a release
+changes how a machine is stored; see that directory's `README.md`.
+
+**The guard.** `tools/config-compat.py` reads the config structs at a past
+revision and names every key that version could write and the working tree
+would refuse:
+
+```bash
+tools/config-compat.py 49d77d4d
+```
+
+It separates three outcomes: `BROKEN` (the file will not load and nothing
+says why — fix it, by folding the key in `MachineConfig::fold_deprecated` or
+by adding a `refuse()` entry naming the replacement), refused on purpose (a
+`refuse()` entry already names what to write), and ignored (the file loads
+but the setting is silently lost — fold it to keep it). It exits 1 on
+`BROKEN`, so it can gate a release. Run it against the last release and the
+last nightly after retiring or renaming any key. It reads the structs as
+text, so it understands `rename`, `alias`, `skip`, `skip_serializing` and
+`deny_unknown_fields`, but not a hand-written `Deserialize` impl: a clean run
+is good evidence, not proof.
 
 ## Strict synthetic REX3 replay corpus
 

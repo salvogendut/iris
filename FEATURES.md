@@ -10,7 +10,7 @@ are below the inventory.
 
 ### iris (core and standalone CLI)
 
-Source: [Cargo.toml](Cargo.toml). Default features are `tlbvmap,rexdiag,lineedit,embedded-proms,http-media`.
+Source: [Cargo.toml](Cargo.toml). Default features are `tlbvmap,rexdiag,lineedit,tui,embedded-proms,http-media`.
 Select with `cargo build --release --features <comma-separated-list>`; add
 `--no-default-features` to drop the core default bundle.
 
@@ -39,7 +39,7 @@ Select with `cargo build --release --features <comma-separated-list>`; add
 | `decode-cache` | Compatibility flag; decoded-instruction caching for the shadow model is unconditional. | — |
 | `tcache_verify` | Assert transparent-cache/RAM coherence on accesses; very slow. | `tcache` |
 | `embedded-proms` | The SGI PROMs built into the binary, each inflated when its machine starts. Without it a machine needs a `prom` file. | — |
-| `default` | Default bundle: `tlbvmap`, `rexdiag`, `lineedit`, `embedded-proms` and `http-media`. | `tlbvmap`, `rexdiag`, `lineedit`, `embedded-proms`, `http-media` |
+| `default` | Default bundle: `tlbvmap`, `rexdiag`, `lineedit`, `tui`, `embedded-proms` and `http-media`. | `tlbvmap`, `rexdiag`, `lineedit`, `tui`, `embedded-proms`, `http-media` |
 | `rex-dirty-upload` | Track conservative Newport framebuffer damage and copy/upload only dirty regions. Opt-in; the default retains the original REX3 and presentation paths. | — |
 | `rex-jit` | Cranelift compiler for Newport draw shaders; complements precompiled shaders. | `cranelift-codegen`, `cranelift-frontend`, `cranelift-jit`, `cranelift-module`, `cranelift-native` |
 | `wgpu` | Host-GPU rasterisation through the common wgpu layer (VPro, IMPACT and experimental GPU-authoritative Newport), plus wgpu window composition. Newport production activation is initially validated on Vulkan and D3D12 and fails closed without CPU fallback. Work in progress; see `clanker/plans/GPUTodo.md`. | `dep:bytemuck`, `dep:pollster`, `dep:wgpu`, `dep:ash` |
@@ -55,6 +55,7 @@ Select with `cargo build --release --features <comma-separated-list>`; add
 | `hostcall` | Private user-mode guest syscall services 3000–3009; IRIX handles other calls. | `dep:iris-hostcall` |
 | `hostgl` | Guest replacement-libGL command replay; macOS (CGL) and Linux (EGL) backends. | `hostcall`, `dep:iris-hostgl` |
 | `lineedit` | Terminal console line editing (history, Ctrl-R, cursor keys, Tab completion of command names) when stdin is a terminal. Default on; `--no-default-features` drops rustyline. | `dep:rustyline` |
+| `tui` | `iris --tui`, the configuration builder in the terminal (ratatui). Default on; a build without it refuses `--tui`. | `dep:ratatui` |
 | `http-media` | CD-ROM images given as `http://` or `https://` URLs, read with HTTP `Range` requests (see [STORAGE.md](STORAGE.md#cd-rom-images-over-http)). Default on; without it such a URL is refused when the disc is opened and the build has no HTTP or TLS code. | `dep:ureq` |
 
 Cargo also exposes these **implicit optional-dependency features**:
@@ -120,6 +121,11 @@ packages (`libgtk-4-dev libadwaita-1-dev` on Debian and Ubuntu,
 `gtk4-devel libadwaita-devel` on Fedora). On macOS and Windows the crate
 builds a binary that only says where to look instead.
 
+This is what the Linux downloads carry: `scripts/dist/package-linux.sh` builds
+it for the deb, rpm, Arch package and tarball, and `scripts/dist/appimage.sh`
+for the AppImage. The release feature set is the same one the other shells
+get (`scripts/dist/lib.sh`'s `DEFAULT_GUI_FEATURES`, plus `bundled`).
+
 | Feature | Effect | Implies |
 |---|---|---|
 | `bundled` | Distribution UI, as for `iris-gui`. | `iris-gui-core/bundled` |
@@ -131,7 +137,7 @@ builds a binary that only says where to look instead.
 
 Source: [iris-audio/Cargo.toml](iris-audio/Cargo.toml). The host audio output
 every sound device plays through (HAL2, MACE audio, RAD1, ICE1724), selected at
-run time with `[audio] host`. It is a workspace of its own, built through the
+run time by an `audio` device's `backend`. It is a workspace of its own, built through the
 core's path dependency, and the core takes its default features.
 
 | Feature | Purpose | Enables |
@@ -239,27 +245,24 @@ Defaults below are **core schema/runtime defaults**, not this checkout's
 sample iris.toml or the GUI New Machine dialog. GUI IP28 creation selects
 R10000/Solid IMPACT and the embedded IP28 PROM; changing `machine.profile` in TOML
 does not automatically replace every other hardware setting. Omit optional
-keys to use defaults; TOML has no `null` value. Put top-level scalars before
+keys to use defaults; `--config-show` and `--config-dump FILE` write the minimal file for what a run is set to, and the GUI saves the same writer's whole form; TOML has no `null` value. Put top-level scalars before
 the first `[section]`, because TOML tables continue until the next header.
 
 ### Top-level scalars
 
 | Key | Default | Values and behavior |
 |---|---|---|
+| `schema` | unset | The configuration format this file is written in. Read, never written: a key an older IRIS has never seen is a hard error to it, so a build must learn to read the stamp a release before any build may write one. A file stamped newer than the build reading it is refused with a line saying to update IRIS, instead of failing on whichever key that build did not recognise. `tools/config-compat.py` checks whether a past version's file still loads. |
 | `prom` | `"prom.bin"` | PROM path, an override: every machine has its own PROM built in (the Indy and Indigo2 chip images; the IRIX 6.5.30 media images for the O2, Octane, Origin 200/2000/Onyx2 and Fuel/Tezro), which runs when this is left at the default. `(embedded)` selects it outright. A file named here must load. At the default, a machine uses `prom.bin`, or else the file name its releases shipped under, if either is in the working directory: `070-1367-012.bin` (IP22), `070-1477-002.bin` (IP28), `ip32prom.rev4.18.bin` (O2), `IP30prom.bin` (Octane), `ip27prom.img` (Origin 200/2000, Onyx2). |
 | `nvram` | `"nvram.bin"` | DS1386 backing file on the Indy and Indigo2, its clock in `<nvram>.clock`; the PROM's environment on the O2 (its flash); the platform RTC/NVRAM store on the Octane, SN0 and IP35 machines. GUI paths are relative to the selected machine folder. |
 | `nveeprom` | `"nveeprom.bin"` | Indigo2 motherboard EEPROM file. GUI paths are relative to the selected machine folder. |
 | `banks` | `[128,128,0,0]` | RAM bank sizes in MB, up to eight entries (two banks on the Fuel, eight on the Tezro and the IP35 brick machines, four elsewhere; entries beyond the profile's bank count must be 0). On the O2 each entry is a DIMM pair's kit (32, 64, 128 or 256), largest first. On the Octane each entry is a pair of DIMMs, 64, 128, 256, 512, 1024 or 2048, filled from bank 0, 8192 in all. See profile constraints below. |
 | `scale` | `1` | Standalone window scale: 1–4. GUI uses its separate vm_scale. |
-| `headless` | `false` | Suppress the standalone window. Newport is not fitted; O2 uses a serial console. Other graphics boards can remain fitted. Audio is independent. |
+| `headless` | `false` | Suppress the standalone window and unplug the keyboard (the `keyboard` slot stays empty), so a PROM that finds none uses its serial console. Hardware is otherwise unchanged: every graphics board stays fitted, and a `none` entry at `graphics` leaves it out. Audio is independent. |
 | `no_audio` | `false` | Disable host audio output. The Indy and Indigo2 then have no HAL2; the O2's MACE audio, the Octane's and Onyx2's RAD1 and the Tezro's ICE1724 stay fitted and run silently. |
 | `keyboard` | `ansi` | Physical shape of the host keyboard: `ansi` (US, `\|` above Enter), `iso` (European) or `jis` (Japanese 106/109; use it with the PROM's `keybd` set to Japanese). It decides which SGI key the host's ambiguous key left of Enter sends; the guest applies the character layout. `--keyboard` overrides. |
 | `gdb_port` | `unset` | Start the GDB TCP stub; debugging is unavailable in lightning builds. |
 | `monitor_port` | `8888 when unset` | Monitor listener on loopback. |
-| `serial_port_a` | `8880 when unset` | SCC channel A listener (tty2); the O2's first serial port, its console when headless. |
-| `serial_port_b` | `8881 when unset` | SCC channel B listener (tty1/console); the O2's second serial port. GUI halt uses this port. |
-| `serial_socket_a` | `unset` | Also serve serial channel A on this Unix socket (raw bytes, one client at a time). |
-| `serial_socket_b` | `unset` | Likewise for channel B. With `ci` the console stays readable through `serial-read` and `wait-serial` as well. |
 | `load_elf` | `unset` | Load a static big-endian MIPS ELF32 binary before starting the CPU. |
 | `cheritest_dump_hook` | `false` | CP0 register 26 dump convention; needs a `test_device` device, unsafe for normal PROM boot. |
 | `nat_subnet` | `192.168.0.0/24 when unset` | CIDR; NAT gateway network+1 and guest network+2. |
@@ -270,9 +273,8 @@ the first `[section]`, because TOML tables continue until the next header.
 | `lock_aspect_ratio` | `true` | Constrain standalone window aspect ratio; false allows letterboxing. |
 | `renderer` | `gl` | What draws the window: `gl`, or `wgpu` (needs a build with the `wgpu` feature). With `wgpu` the window is presented through wgpu on the same GPU as a VPro or IMPACT whose raster unit is on the GPU, and its frames are shown without being read back. The iris-gui front end ignores it. |
 | `vsync` | `false` | Wait for the host monitor's vertical sync when a frame is shown. Off, frames are shown at once and the guest's video timing is independent of the host monitor; on an X11 desktop with no compositor this can tear. On, a present can wait up to one host frame, which also delays the guest's vertical retrace. The iris-gui front end ignores it. |
-| `serial_log` | `unset` | Log what the guest sends on its serial console (channel B on the Indy and Indigo2, A on the Octane and O2). An existing file is added to, or started over with `serial_log_overwrite`. Used by CI and GUI serial capture. `-` writes to standard output (for a container's log collector). |
-| `serial_log_overwrite` | `false` | Start `serial_log`, `serial_log_a` and `serial_log_b` over each run instead of adding to them, so a script tailing the file sees only this run. `--serial-log-overwrite` sets it. |
-| `serial_log_a`, `serial_log_b` | `unset` | Log what the guest sends on channel A or B when that channel is not the console (A on the Indy and Indigo2, B on the Octane and O2; `serial_log` is the console's), appended to like `serial_log`. |
+| `serial_log` | `unset` | Log what the guest sends on its serial console (`machine.console`). An existing file is added to, or started over with `serial_log_overwrite`. Used by CI and GUI serial capture. `-` writes to standard output (for a container's log collector). |
+| `serial_log_overwrite` | `false` | Start `serial_log` and every `log:` end of a `serial` device over each run instead of adding to them, so a script tailing the file sees only this run. `--serial-log-overwrite` sets it. |
 | `serial_log_timestamps` | `off` | `off` (raw transcript), `wall` (prefix each completed line with a UTC ISO-8601 stamp) or `ecs` (one Elastic Common Schema JSON document per non-empty line, logger `irix.guest`, control characters dropped). A partial line is held until its newline and written on stop. `--serial-log-timestamps` overrides. |
 | `scsi_deferred_int` | `true` | Defer SCSI status interrupts for BSD compatibility. |
 
@@ -280,10 +282,14 @@ the first `[section]`, because TOML tables continue until the next header.
 
 | Key | Default | Values and behavior |
 |---|---|---|
-| `machine.profile` | `indy_ip24` | indy_ip24, indigo2_ip22, indigo2_ip28, o2_ip32 (configured by `[o2]`, see [the O2 guide](docs/o2-ip32.md)), octane_ip30 (configured by `[octane]`, see [the Octane guide](docs/octane-ip30.md)), origin200_ip29 (configured by `[origin200]`, see [the Origin 200 guide](docs/origin200-ip29.md)), origin2000_ip27 (configured by `[origin2000]`, see [the Origin 2000 guide](docs/origin2000-ip27.md)), onyx2_ip27 (configured by `[onyx2]`, see [the Onyx2 guide](docs/onyx2-ip27.md)), fuel_ip34 (configured by `[fuel]`, see [the Fuel guide](docs/fuel-ip34.md)), tezro_ip53 (configured by `[tezro]`, see [the Tezro guide](docs/tezro-ip53.md)), origin3200_ip35 (configured by `[origin3200]`, see [the Origin 3200 guide](docs/origin3200-ip35.md)), onyx3000_ip35 (the Origin 3200 with a G-brick or a V-brick; `[graphics] board` picks it, see [the Onyx 3000 guide](docs/onyx3000-ip35.md)). |
+| `machine.profile` | `indy_ip24` | indy_ip24, indigo2_ip22, indigo2_ip28, o2_ip32 (configured by `[o2]`, see [the O2 guide](docs/o2-ip32.md)), octane_ip30 (configured by `[octane]`, see [the Octane guide](docs/octane-ip30.md)), origin200_ip29 (configured by `[origin200]`, see [the Origin 200 guide](docs/origin200-ip29.md)), origin2000_ip27 (configured by `[origin2000]`, see [the Origin 2000 guide](docs/origin2000-ip27.md)), onyx2_ip27 (configured by `[onyx2]`, see [the Onyx2 guide](docs/onyx2-ip27.md)), fuel_ip34 (configured by `[fuel]`, see [the Fuel guide](docs/fuel-ip34.md)), tezro_ip53 (configured by `[tezro]`, see [the Tezro guide](docs/tezro-ip53.md)), origin3200_ip35 (configured by `[origin3200]`, see [the Origin 3200 guide](docs/origin3200-ip35.md)), onyx3000_ip35 (the Origin 3200 with a G-brick or a V-brick; a graphics `[[devices]]` entry picks it, see [the Onyx 3000 guide](docs/onyx3000-ip35.md)). |
 | `machine.cpu` | the machine's first | A family (`r4400`, `r5000`, `r10000`, `r12000`, `r14000`, `r16000`), meaning the machine's part of that family, or a part (`r14000_600`); independent of build features. With `test_device` set (the bare-metal benchmark rig) any part is accepted on any machine, `r14000_500` and the R16000 parts among them. Indy and `indigo2_ip22`: r4400, r5000; `indigo2_ip28`: r10000; O2: r5000, r10000, r12000; Octane: r10000, r12000, r14000; Origin 200, Origin 2000 and Onyx2: r10000 (`r10000_180`), r12000 (`r12000_270`); Fuel: r14000 (`r14000_500`); Tezro: r16000 (a bare `r16000` is `r16000_700`; `r16000_800`, `r16000_900` and `r16000_1000` are the other parts it ships with); Origin 3200: r12000 (`r12000_400`, with 8 MiB of secondary cache). The first listed is the default. |
 | `machine.cache` | `auto` | How the CPU caches are modelled: `full` (tags, line data, LRU and write-back, as on a real R4400 or R5000; transparent in a `tcache` or `jitv2` build, which keeps tags and states but writes through to memory), `shadow` (memory is the only store; tag arrays only answer CACHE instructions, the faster model under jitv2) or `auto` (`shadow` in a `jitv2` build, `full` otherwise). The R10000 family always uses `shadow`. `--cache` overrides. |
 | `machine.cpus` | `1`; `4` on the Tezro | Processors fitted on each node board, each run on its own host thread. 2 on the Octane; see [its guide](docs/octane-ip30-multiprocessor.md). 1, 2 or 4 on the Tezro; one selects the one-processor board with one PIC, two or four the board with two PICs. 1, 2 or 4 on each C-brick of the Origin 3200 and Onyx 3000, so two C-bricks run up to eight. 1 or 2 on each node board of the Origin 200, Origin 2000 and Onyx2, so a two-board deskside runs four. |
+| `machine.console` | the machine's own | The port that serves `--ci` and `serial_log`: `serial1`, `serial2` (the Onyx2's MediaIO adds `serial3` and `serial4`), or `l1` on the Fuel, Tezro, Origin 3200 and Onyx 3000, which start on it. On the Tezro this selects the host connection only: the PROM uses the L1 until `console ioc4` is run in its Command Monitor and the machine is reset; it then uses the first IOC4 port (`serial1`), and keeps the choice in the `flash` file. |
+| `machine.prid` | the part's | The CP0 PRId the guest reads, such as `0x0440` for an R4400 revision 4.0. For trying how a PROM or IRIX treats a revision iris does not ship as a part; the processor itself does not change. Every machine and processor. |
+| `machine.clock_multiplier` | `2` | The processor clock over the system clock, as CP0 Config.EC reports it to the guest: 2, 3, 4, 6 or 8 on an R4400; 2 to 8 on an R5000. It changes only what the guest reads, not timing. The R10000 family refuses it: there the board's mode word sets the divisor. |
+| `machine.fpu_prid` | the part's | The FPU's implementation and revision register (FIR, CP1 register 0), as `prid`. |
 | `machine.emu_id` | `0` | 0 to 4095; only the Fuel and Tezro take it, and other machines refuse a nonzero one. Mints the machine's system id (`sysinfo -s`, `lmhostid`) in iris's layout. When nonzero it gives the station address `08:00:69:e2:<emu_id>`, which is the Fuel's id. The Tezro's L1 system serial is `LEMU2<emu_id>0`, whose fold is the Tezro's id. 0 is the generic id. See [the Fuel guide](docs/fuel-ip34.md) and [the Tezro guide](docs/tezro-ip53.md). |
 
 The keys in the sections below, down to `[onyx3000]`, and those of
@@ -321,9 +327,8 @@ Fuel settings apply when `machine.profile = "fuel_ip34"`.
 | Key | Default | Values and behavior |
 |---|---|---|
 | `flash` | unset | Persistent 16 MiB boot-flash file. Unset, the flash is volatile. |
-| `console` | `l1` | `l1`, `ioc3_a` or `ioc3_b`. Selects the guest console connection; the console serves CI and `serial_log`. |
-| `l1_port` | `8882` | Host TCP port for the L1 console. The IOC3's ports use `serial_port_a` and `serial_port_b`. |
-| `l1_log` | unset | Optional serial log path for L1 output when an IOC3 port is selected as console. |
+| `l1_port` | `8882` | Host TCP port for the L1 console. |
+| `l1_log` | unset | Optional serial log path for L1 output when it is not the console. |
 | `ps2_input` | `true` | Fit the IOC3's PS/2 keyboard and mouse and feed them host input. |
 | `usb_input` | `false` | Plug a USB keyboard and mouse into the OHCI controller's first two root ports and send host input to them instead of the PS/2 pair, which stays fitted unless `ps2_input = false`. |
 | `l1_revision` | `1.48.1` | L1 firmware revision as `major.minor.patch`, decimal. The guest reads it with L1 request `0x0005`. |
@@ -331,7 +336,7 @@ Fuel settings apply when `machine.profile = "fuel_ip34"`.
 
 The machine has one 500 MHz R14000 and 512 MiB of RAM in two 256 MiB
 banks (`banks` must be `[256, 256]`), and runs on a serial console unless
-`[graphics] board` fits a VPro. A `[fuel]` table is written to a
+a `vpro` device entry adds a VPro. A `[fuel]` table is written to a
 saved config only when one of these keys is set. See the
 [Fuel guide](docs/fuel-ip34.md).
 
@@ -342,11 +347,9 @@ Tezro-specific settings apply when `machine.profile = "tezro_ip53"`.
 | Key | Default | Values and behavior |
 |---|---|---|
 | `flash` | unset | Persistent 16 MiB boot-flash file. Unset, the flash is volatile. |
-| `console` | `l1` | `l1`, `ioc4_a`, `ioc4_b`, `ioc4_c` or `ioc4_d`. Selects the host connection only. The PROM uses the L1 until `console ioc4` is run in its Command Monitor and the machine is reset; it then uses UART A (`ioc4_a`) only, and keeps the choice in the `flash` file. |
 | `l1_port` | `8882` | Host TCP port for the L1 console. |
-| `l1_log` | unset | Optional serial log path for L1 output when an IOC4 port is selected as console. |
-| `serial_port_c`, `serial_port_d` | `8883`, `8884` | Host TCP ports of IOC4 ports 2 and 3; ports 0 and 1 use `serial_port_a` and `serial_port_b`. |
-| `audio` | `false` | Add the ICE1724 audio controller on the IO9's PCI bridge. Off, the bridge's bus is empty. On, it plays to the host as `[audio]` sets, or silently with `no_audio`. See the [Tezro guide](docs/tezro-ip53.md). |
+| `l1_log` | unset | Optional serial log path for L1 output when it is not the console. |
+| `audio` | `false` | Add the ICE1724 audio controller on the IO9's PCI bridge. Off, the bridge's bus is empty. On, it plays to the host as an `audio` entry at `CARD/audio` sets, or silently with `no_audio`. See the [Tezro guide](docs/tezro-ip53.md). |
 
 The machine runs the 700 MHz R16000 (`r16000_700`, the default), or the 800, 900
 or 1000 MHz one (`r16000_800`, `r16000_900`, `r16000_1000`, with 4, 8 and 16 MiB
@@ -365,21 +368,19 @@ Origin 3200 settings apply when `machine.profile = "origin3200_ip35"`.
 |---|---|---|
 | `c_bricks` | `1`; `2` on an Onyx 3000 with a V12 | 1 or 2 C-bricks, each with `machine.cpus` processors. Two are joined by the direct NUMAlink cable. |
 | `flash` | unset | Persistent 16 MiB boot-flash file of the first C-brick; the second keeps its own at the name with `.1` added. Unset, the flash is volatile. |
-| `console` | `l1` | `l1`, `ioc3_a` or `ioc3_b`. Selects the guest console connection. |
-| `l1_port` | `8882` | Host TCP port for the first C-brick's L1 console. |
-| `l1_log` | unset | Optional serial log path for L1 output when an IOC3 port is selected as console. |
+| `l1_port`, `l1_log` | `8882`, unset | Host TCP port and log of the first C-brick's L1 console, as for the Fuel. |
 | `l1_revision`, `brick_serial` | `1.48.1`, `EMUN00` | What the first C-brick's L1 reports, as for the Fuel. |
 
 `banks` is per C-brick and defaults to two 256 MiB banks; 256 and 512 MiB banks
 are accepted, in the matched pairs a lane of the memory controller holds. The I-brick's Fibre Channel
-adapter is always fitted; its disks are `hdd` devices at `xio15/pci0/1/lN`. A `[origin3200]` table is
+adapter is always fitted; its disks are `hdd` devices at `xio15/pci0/1/loopN`. A `[origin3200]` table is
 written to a saved config only when one of these keys is set. See the
 [Origin 3200 guide](docs/origin3200-ip35.md), which lists its limits.
 
 ### [onyx3000]
 
 Onyx 3000 settings apply when `machine.profile = "onyx3000_ip35"`. The keys are
-those of `[origin3200]`, with the same defaults: `c_bricks` (`[machine] nodes`), `flash`, `console`,
+those of `[origin3200]`, with the same defaults: `c_bricks` (`[machine] nodes`), `flash`,
 `l1_port`, `l1_log`, `l1_revision` and `brick_serial`. Either graphics board
 takes one or two C-bricks; `c_bricks` left unset is 2 with a V12, whose V-brick
 then has a C-brick of its own. A `[onyx3000]` table is written to a saved config only when
@@ -387,11 +388,10 @@ one of them is set. See [the Onyx 3000 guide](docs/onyx3000-ip35.md).
 
 ### [graphics]
 
+How the host draws the graphics board. The board itself is a `[[devices]]` entry, [below](#graphics-boards).
+
 | Key | Default | Values and behavior |
 |---|---|---|
-| `graphics.board` | `newport`; `solidimpact` on the Octane | newport, xz, extreme, solidimpact, highimpact, maximpact, v6, v8, v10, v12, ir2, ir2:2rm, ir2e, ir2e:2rm, ir3, none. `ir2` and `ir2:2rm` are the Onyx2 deskside's InfiniteReality2 pipe with one or two raster managers; `ir2e` and `ir2e:2rm` are the InfiniteReality2E (GE16-4, RM9, 64 MB texture per raster manager), which also fits the deskside. The Onyx2 takes only the first four or `none`; the default is `none`. Extreme is Indigo2 only. The Octane takes only `solidimpact` (SI), `highimpact` (SI with texture option), `maximpact` (MXI), `v6`, `v8`, `v10`, `v12` (the VPro boards, also `vpro:v12` and so on; need an IRIX install with the VPro driver, IRIX 6.5.10 or later and PROM 4.0, or 4.5 for the V10 and V12, which shipped only in the Octane2 and so give the machine the Octane2's Crossbow 1.4 and Bridge revision) or `none` (no board: the machine runs on its serial console, with no window). The Fuel takes `v12` or `v10` in its graphics slot, or `none`, its default. The Tezro takes `v12` at widget 12, or `none`, its default. The Onyx 3000 (`onyx3000_ip35`) takes `ir3`, its default, an InfiniteReality3 pipe on a G-brick at widget 11 of the I-brick, or `v12`, on a V-brick with a second C-brick (widget 8, an approximation) or with one C-brick at widget 11 of the I-brick; it has no `none`. |
-| `graphics.flash` | unset | InfiniteReality2: the file that keeps the pipe's 512 KiB flash EEPROM between runs; created when absent. Unset keeps it in memory. |
-| `graphics.resolution` | `guest` | guest, 1024x768, 1280x960, 1280x1024; presets require Newport. |
 | `graphics.threads` | `2` | Worker threads the board's fragment pipeline draws on, at least 1. VPro and InfiniteReality: the screen tiles' owners, besides its front-end and raster threads; more help on a host with cores to spare. |
 | `graphics.tile` | `32` | VPro and InfiniteReality: the fragment pipeline's screen tile size in pixels, a power of two from 8 to 256. Each tile's work runs in order on one worker at a time; with many threads, 64 can be faster. |
 | `graphics.raster` | `cpu` | VPro, IMPACT and Newport: where the raster unit runs. `cpu` keeps the existing board path; `wgpu` draws on the host GPU through wgpu compute (needs a build with the `wgpu` feature). Newport's experimental production mode makes its complete RGB and auxiliary planes GPU-authoritative and has no unsupported-operation CPU fallback. An IMPACT board then has one raster engine, whatever `IRIS_MGRAS_ENGINES` says. |
@@ -412,40 +412,68 @@ SCSI controller), `pci0/3` (the O2's PCI option slot) or `gio1`. Each machine al
 aliases, such as `scsi0/t1`, `scsi1/t4`, `pci_slot`, `io2` or `bus1-slot2`. Left out, or naming a bus
 (`xio13/pci0`), `at` picks the first free slot that fits: devices with a full slot claim first, then
 those that name a bus, then the rest, each in file order. A SCSI disk with no slot takes the first free
-target. `iris --list-slots` prints every slot of a machine with its aliases, what is in it and what it
+target. `iris --list-slots` prints the machine's slots as a tree with their aliases, what is in each and what it
 takes; `--device [NAME:]TYPE[@SLOT][,KEY=VALUE]...` adds or replaces one from the command line.
 
 | `type` | Goes in | Keys |
 |---|---|---|
 | `hdd` | a SCSI target, or a Fibre Channel loop ID | `path` (raw or CHD), `overlay` (copy-on-write sidecar `PATH.overlay`, or a CHD's `.diff.chd`; one emulator at a time can use it, and a `--ci` run keeps its own in the temporary directory; see [STORAGE.md](STORAGE.md)), `write_cache` (default `true`: a write completes once the host has it and a sync follows within about 5 s; `false` stores every write first), `scratch` (a host-managed raw volume; no overlay) and `size_mb` (64 when unset, for a new scratch image) |
 | `cdrom` | a SCSI target | `path` (a file, or an `http://` or `https://` URL, [STORAGE.md](STORAGE.md#cd-rom-images-over-http); empty means an empty tray), `discs` (more changer images), `overlay` |
-| `daynaport` | a SCSI target | `mac` (`00:80:19:44:50:<target>` when unset), `subnet` (`192.168.10.0/24` when unset, separate from ec0's). Refused on the machines with built-in Ethernet only (the O2, the Origin 200, Origin 2000 and Onyx2, the Fuel and the Tezro) and with `network.mode = "stream"`. |
+| `daynaport` | a SCSI target | `mac` (`00:80:19:44:50:<target>` when unset), `subnet` (`192.168.10.0/24` when unset, separate from ec0's). Refused on the machines with built-in Ethernet only (the O2, the Origin 200, Origin 2000 and Onyx2, the Fuel and the Tezro) and when the onboard Ethernet's backend is a `stream:` segment. |
 | `nvme` | a PCI slot | `path` (raw or CHD, at most 2 TiB), `overlay`, `write_cache` (as for `hdd`). An NVM Express controller with one namespace; any number per machine; see [docs/nvme.md](docs/nvme.md). |
-| `qla2200` | a PCI slot | A QLogic ISP2200 Fibre Channel adapter; its disks are `hdd` entries at `CARD/lN`, N the loop ID 0 to 125. The Origin 3200 and Onyx 3000 have one fitted at `xio15/pci0/1`. See [docs/fibre-channel.md](docs/fibre-channel.md). |
-| `ice1724` | a PCI slot | The IC Ensemble ICE1724 audio card; plays as `[audio]` sets. |
+| `qla2200` | a PCI slot | A QLogic ISP2200 Fibre Channel adapter; its disks are `hdd` entries at `CARD/loopN`, N the loop ID 0 to 125. The Origin 3200 and Onyx 3000 have one fitted at `xio15/pci0/1`. See [docs/fibre-channel.md](docs/fibre-channel.md). |
+| `camera` | the Indy's video input (`video`; `--list-slots` shows it) | `backend`: `webcam:N` (host camera N, `webcam:0` when unset), `test_pattern` or `black`; `standard`: `ntsc` (60 fields/s) or `pal` (50). With no entry VINO stays mapped but has no source and starts no DMA thread. |
+| `net` | an Ethernet port (`ethernet`: the machine's own; a card that has one brings `CARD/ethernet`) | `backend`: `nat` (the default: the built-in gateway), `pcap` or `pcap:IFACE` (a host interface; needs `--features pcap`), `stream:tcp:IP:PORT` or `stream:unix:PATH` (a private segment; not shared with a DaynaPort); `mac` (`08:00:69:12:34:56` when unset; injected only into blank PROM battery-backed MAC slots). A port with no entry is NAT, and `none` there unplugs it (the MAC goes with the entry). See [NETWORKING.md](NETWORKING.md). |
+| `audio` | a sound port (`audio`: the Indy's, Indigo2's, O2's, Octane's and Onyx2's own chip; an ICE1724 card brings `CARD/audio`) | `backend`: `default` (CoreAudio on macOS, WASAPI on Windows, a PulseAudio server or PipeWire's pipewire-pulse on Linux and the other Unixes), `pulse`, `wasapi`, `coreaudio`, `null` (the device runs and its sound is discarded) or `file:PATH` (a 48 kHz 16-bit WAV file, written in real time as the host stream would play it, silence included; for headless runs and for checking what a guest played); `prebuf_ms` (`20`: how much sound a stream holds before it plays, the margin against a late guest and the latency iris adds); `latency_ms` (the host device's buffer; unset: its low-latency default); `channels` (`2`: speakers the Tezro's multichannel card plays to, 2, 4, 6 or 8; other sound devices are stereo); `input_file` (HAL2 analog input from a raw stereo s16le PCM file or Unix FIFO at the guest ADC rate). The stream follows a change of the host's default output device and keeps running with no device or server until one appears. A port with no entry plays to the host, and `none` there keeps the chip and discards its sound. |
+| `serial` | a serial port (`serial1`, `serial2`, ...; `--list-slots` lists them) | `backend`: one string or a list of `tcp:PORT` (telnet on 127.0.0.1, 0 = any free port), `unix:PATH` (raw bytes) and `log:PATH` (a transcript). The device replaces the port's default (TCP 8880 and up; under `--ci` any free port on every port but the console); with no `backend` the port is unplugged. `hostserial`, `midi_synth` and `midi_raw` put a device on the port instead. See [HELP.md](HELP.md#serial-ports). |
+| `ice1724` | a PCI slot | The IC Ensemble ICE1724 audio card; plays as the `audio` entry at `CARD/audio` sets. |
 | `pci_cage`, `pci_shoehorn` | an Octane XIO slot (`xio9` to `xio13`; the cage at `xio13`, alias `pci_module`) | The PCI module (slots 1 to 3) and the single-slot XIO-to-PCI adapter; see [docs/pci.md](docs/pci.md#option-boards-in-xio-slots). |
 | `pci_bridge` | a PCI slot | A PCI-to-PCI bridge, with one slot behind it at `BRIDGE/pci0/0`. |
 | `virtio_serial` | a spare slot (a GIO slot on the Indy and Indigo2) | `port` tables, `[[devices.port]]`, at most 31: `name`, `console`, and `tcp_port` (raw TCP on 127.0.0.1) or `socket` (a Unix socket, exclusive with `tcp_port`); one console on TCP 8890 when none. See [docs/dev/virtio-serial.md](docs/dev/virtio-serial.md). |
 | `virtio_9p` | a spare slot | `path` (required), `tag` (`"share"`), `readonly`, `owners` (`"squash"` or `"passthrough"`), `uid`, `gid`, `uid_map`, `gid_map`. Needs a Unix host; see [docs/dev/virtio-9p.md](docs/dev/virtio-9p.md). |
-| `ultra64`, `test_device`, `newport` | `gio0` | The N64 development board (needs an external gopher64 peer), the bare-metal test device (`dump`, `run_config` as `time_pct=N,repeats=N,groups=MASK`; with `cheritest_dump_hook`) and the Indy's or Indigo2's second Newport head. |
-| `hostserial` | a serial port, `serialN` (IRIX's `/dev/ttydN`: `serial1` and `serial2`, on the Tezro `serial3` and `serial4`); `at` is required | `path` (required): a host serial port such as `"/dev/ttyUSB0"`. Its rate, framing, DTR, RTS and break follow the guest; its CTS, DCD, DSR and RI are the guest's modem inputs. Linux and macOS. See the serial ports section of [HELP.md](HELP.md). |
-| `midi_synth` | a serial port, as `hostserial` | `path` (required): a General MIDI SoundFont (`.sf2`), loaded at start. `gain` (`1.0`, 0 to 16): times the synth's own level, which leaves room for many voices; the host mix clips above full scale. Plays into the host's audio as a stream of its own (muted by `no_audio`); with `[audio] file`, into a file beside it (`out.wav` → `out-midi.wav`); `IRIS_MIDI_CAPTURE=file.wav` also records it. |
+| `ultra64`, `test_device` | `gio0` | The N64 development board (needs an external gopher64 peer), the bare-metal test device (`dump`, `run_config` as `time_pct=N,repeats=N,groups=MASK`; with `cheritest_dump_hook`) and the Indy's or Indigo2's second Newport head, and the Indigo2's second IMPACT. |
+| `hostserial` | a serial port, `serialN`, N the number on the machine's case (`serial1` and `serial2`; the Onyx2's MediaIO adds `serial3` and `serial4`); `at` is required | `path` (required): a host serial port such as `"/dev/ttyUSB0"`. Its rate, framing, DTR, RTS and break follow the guest; its CTS, DCD, DSR and RI are the guest's modem inputs. Linux and macOS. See the serial ports section of [HELP.md](HELP.md). |
+| `midi_synth` | a serial port, as `hostserial` | `path` (required): a General MIDI SoundFont (`.sf2`), loaded at start. `gain` (`1.0`, 0 to 16): times the synth's own level, which leaves room for many voices; the host mix clips above full scale. `backend` (the host's default): where it plays, as an `audio` entry's backend (`default`, `pulse`, `wasapi`, `coreaudio`, `null` or `file:PATH`), whatever the machine's own sound does. It plays as a stream of its own (muted by `no_audio`); with a `file:` backend, into a file beside it (`out.wav` → `out-midi.wav`); `IRIS_MIDI_CAPTURE=file.wav` also records it. |
 | `midi_raw` | a serial port, as `hostserial` | `path` (required): a host MIDI port. A raw MIDI device (Linux: `"/dev/snd/midiC1D0"` or `"/dev/midi1"`) passes the bytes as they are, both ways; a host serial port with a MIDI interface (`"/dev/ttyUSB0"`) is set up as `hostserial` does. |
-| `graphics` | a graphics port or slot (`gfx`, `xio11`, `node1/xio8`) | Where the board goes; which board it is stays `[graphics] board`. Left out, the machine places it. |
+| `keyboard` | the `keyboard` slot, on every machine but the Origin 200, Origin 2000 and Onyx2 | The keyboard (PS/2, or USB on the machines whose keyboard is), placed by default. `headless`, or `none` at `keyboard`, leaves the slot empty unless an entry places one. |
+| `newport`, `express`, `impact`, `vpro`, `kona` | the graphics slot (alias `graphics`) | A graphics board; see [Graphics boards](#graphics-boards). |
+| `none` | any slot; `at` is required | Leaves the slot empty, so the default for it is not placed. A graphics board slot stays free for another board; any other slot stays held. At a serial, Ethernet or sound port it also drops the host end, as a `serial` with no `backend`; an Ethernet port's MAC goes too, and the machine's own is used, and a sound port's chip keeps running with its sound discarded. The Indy and Indigo2 always have their Ethernet. |
+
+<a id="graphics-boards"></a>
+
+#### Graphics boards
+
+The graphics board is an entry whose `type` is its family and whose `model` picks the board in it. Each
+machine's slot list (`iris --list-slots`) says which boards go where: `graphics` is the alias of its main
+graphics slot, and the board that slot holds when nothing says otherwise is in the HAS column. An entry with
+no `at`, or `at = "graphics"`, replaces that board; an entry at another slot adds to it. `type = "none"` at
+`graphics` leaves the slot empty.
+
+| `type` | `model` | Other keys | Machines |
+|---|---|---|---|
+| `newport` | none: the XL24 | `resolution`: `guest` (default), `1024x768`, `1280x960` or `1280x1024` | Indy, Indigo2, IP28 (default); a second head at `gio0` |
+| `express` | `xz`, `elan`, `extreme` | | Indy and Indigo2: `xz` is the Indy XZ (GR3-XZ, 4 GE7) or the early Indigo2 XZ (GR3-XZ, 2 GE7); `elan` the late Indigo2 XZ (GR3-Elan, 4 GE7); `extreme` the Indigo2 Extreme (GU1-Extreme, 8 GE7, modelled with one RE3 of its two). `elan` and `extreme` are Indigo2 only. See [the GR2 guide](docs/graphics/gr2-xz-extreme.md) |
+| `impact` | `solid`, `high`, `max` (`solidimpact`, `highimpact` and `maximpact` also work) | | Octane (default `solid`), Indy, Indigo2, IP28; a second board at `gio0` on the Indigo2 and IP28 |
+| `vpro` | `v6`, `v8`, `v10`, `v12` | | Octane (needs an IRIX install with the VPro driver, IRIX 6.5.10 or later and PROM 4.0, or 4.5 for the V10 and V12, which shipped only in the Octane2 and so give the machine the Octane2's Crossbow 1.4 and Bridge revision); Fuel `v10`, `v12`; Tezro `v12` at widget 12; Onyx 3000 `v12` in a V-brick on a second C-brick (widget 8, an approximation); an Octane takes more in any XIO slot (`slot_cd`, as the Octane2's Dual Head module has it) |
+| `kona` | `ir2`, `ir2e`, `ir3` | `raster_managers` (1 or 2, default 1), `flash`: the file that keeps the pipe's 512 KiB flash EEPROM between runs, created when absent; unset keeps it in memory | Onyx2 deskside: `ir2` (InfiniteReality2), `ir2e` (GE16-4, RM9, 64 MB texture per raster manager) and `ir3` (inferred); Onyx 3000: `ir3` (default), a G-brick at widget 11 of the I-brick |
+
+The Fuel, Tezro and Onyx2 have a graphics slot and no default board, so they run on their serial console
+until an entry places one. The Onyx 3000 needs a board. The Origin 200, Origin 2000 and Origin 3200 have no
+graphics slot, and the O2's built-in CRIME/GBE (alias `graphics`) takes no entry.
 
 virtio devices take only the spare slots a board has for them, never a real slot (the Octane's Bridge
 devices 7, 5 and 6, the Tezro's IO9 bus 1); `at` can name any slot. A snapshot records each device at its slot: see [Snapshots](#snapshots).
 
 #### Old keys
 
-The keys iris wrote before `[[devices]]` still load, each with a warning saying what it became, and will be
-removed in a later release: `[scsi.N]` tables (with `controller`, `kind` and `cdrom`), `[ultra64]`,
-`[virtio_serial]` and `[virtio_9p]` (with `slot`), `graphics.heads = 2`, `test_device` and its two companions,
-and the command-line `--scsi1`/`--cdrom4` family and `--test-device`.
+The keys iris wrote before `[[devices]]` still load, and will be removed in a later release. A run that
+reads any says so in one line naming them, and `--config-dump FILE` writes the file in the current form: `[scsi.N]` tables (with `controller`, `kind` and `cdrom`), `[ultra64]`,
+`[virtio_serial]` and `[virtio_9p]` (with `slot`), `test_device` and its two companions,
+`[graphics] board`, `heads`, `resolution` and `flash` and `[impact] gfx` (each old board name becomes its entry; [HELP.md](HELP.md#graphics-boards)
+lists them), and the command-line `--scsi1`/`--cdrom4` family, `--test-device` and `--graphics`.
 
 `[nvme]`, `[[xio_board]]`, `[fibre_channel]`, `[machine] audio_card`, the `audio` flags, `[graphics] node` and
-`widget`, and `bridge_slot` no longer load. A file with one is refused, and the error names the `[[devices]]`
-entry to write instead.
+`widget` and `bridge_slot` no longer load. A file with one is refused, and the error names the entry to write.
 
 ### Snapshots
 
@@ -459,11 +487,7 @@ is refused too, since the saved bus has no slot for it. A virtio-9p share cannot
 
 | Key | Default | Values and behavior |
 |---|---|---|
-| `network.mode` | `nat` | nat, pcap, stream or off (no Ethernet; every machine but the Indy and Indigo2). Stream needs `network.stream`. PCAP needs build support and host capture permissions. PCAP works on every Ethernet; stream on every onboard one, not on a DaynaPort. |
-| `network.stream` | `unset` | `tcp:IP:PORT` or `unix:PATH`: the server of the private segment for `mode = "stream"` (QEMU `-netdev stream` framing). See NETWORKING.md. |
-| `network.pcap_interface` | `auto-pick when unset` | Interface name or numeric list index; PCAP only. |
 | `network.nfs_pcap_ip` | `unset` | Virtual LAN IP for the built-in NFS responder in PCAP mode. |
-| `network.mac` | `08:00:69:12:34:56 when unset` | ec0 MAC; injected only into blank PROM battery-backed MAC slots. |
 | `network.tftp_dir` | `unset` | Read-only TFTP root at the NAT gateway for PROM network boot. |
 | `network.rsh_dir` | `unset` | Root for the built-in rsh server at the NAT gateway (TCP 514): `rsh <gateway> cat\|dd\|ls\|echo\|pwd`, read-only, nothing runs on the host. |
 | `network.rx_hold` | `true` | Indy and Indigo2: frames for the guest wait in iris, off the virtual wire, while the next one would fill the last descriptor of its receive ring before the driver has reaped the filled ones, and for at most 100 ms. A frame that reaches a stopped receive channel is lost either way, as on the wire. `false` never waits. |
@@ -486,14 +510,6 @@ Omit `[nfs]` to disable the share; the default forward list is empty.
 | `port_forward[].guest_port` | `required` | Guest destination port. |
 | `port_forward[].bind` | `localhost` | localhost or any; any listens on all interfaces. |
 
-### [vino]
-
-| Key | Default | Values and behavior |
-|---|---|---|
-| `vino.source` | `off` | off, test_pattern, camera, black. |
-| `vino.standard` | `ntsc` | ntsc (60 fields/s) or pal (50 fields/s). |
-| `vino.camera_index` | `0` | Host camera index; meaningful only for source=camera. |
-
 ### [vnc]
 
 | Key | Default | Values and behavior |
@@ -502,22 +518,7 @@ Omit `[nfs]` to disable the share; the default forward list is empty.
 | `vnc.max_fps` | `30` | Most updates a second sent to a viewer (1–120). |
 | `vnc.password_file` | `unset` | File holding the VNC password (RFB VNC Authentication: first 8 bytes; a trailing newline is dropped). `--vnc-password-file` sets it. Unset: `IRIS_VNC_PASSWORD_FILE`, then `IRIS_VNC_PASSWORD` (the password itself) from the environment, then no password. Standalone `iris` only; see [HELP.md](HELP.md#vnc). |
 
-### [audio]
-
-| Key | Default | Values and behavior |
-|---|---|---|
-| `audio.host` | `"default"` | Host audio system: `"default"` (CoreAudio on macOS, WASAPI on Windows, a PulseAudio server or PipeWire's pipewire-pulse on Linux and the other Unixes), `"pulse"`, `"wasapi"`, `"coreaudio"`, or `"null"` (the devices run and their sound is discarded). `"alsa"` and `"pulseaudio"` from older configurations mean `"default"` and `"pulse"`. The stream follows a change of the host's default output device, and keeps running with no device or server until one appears. `--audio-host` overrides. |
-| `audio.prebuf_ms` | `20` | How much sound a stream holds before it plays and keeps queued afterwards: the margin against the emulated device running late, and the latency iris adds. Raise it if sound breaks up on a busy host. |
-| `audio.latency_ms` | `unset` | How much the host's device should buffer. Unset: the host system's low-latency default. |
-| `audio.channels` | `2` | Speakers the Tezro's multichannel card plays to: 2, 4 (quad), 6 (5.1) or 8 (7.1). The card folds its channels down to this many; any other value plays stereo. Other sound devices are stereo. |
-| `audio.file` | `unset` | Play into this WAV file instead of a sound card: 48 kHz 16-bit, written in real time as the host stream would play it, silence included. For headless runs and for checking what a guest played. |
-| `audio.input_file` | `unset` | Feed HAL2 analog input from raw stereo s16le PCM at the guest ADC rate. Accepts a regular file or Unix FIFO. |
-
-Embedded frontends can set the runtime-only `AudioConfig.output` factory to
-receive bounded 48 kHz stereo PCM instead of opening CPAL. This hook is not a
-TOML option and does not change the standalone defaults above; see
-[HACKING.md](HACKING.md). Host mute should discard samples while keeping
-`no_audio = false`, so the emulated audio hardware remains available.
+Embedded frontends can set the runtime-only `AudioConfig.output` factory to receive 48 kHz stereo PCM. See [HACKING.md](HACKING.md).
 
 ### [jitv2]
 
@@ -534,7 +535,8 @@ TOML option and does not change the standalone defaults above; see
 |---|---|---|
 | `debug.gui_gl_capture` | `false` | GUI GL compositor capture path (IRIS_GUI_GL). |
 | `debug.no_idle` | `false` | Suppress idle parking (IRIS_NO_IDLE); useful with idle-pause builds. |
-| `debug.debug_log` | `""` | Device log specification (IRIS_DEBUG_LOG); developer instrumentation required. |
+| `debug.log` | `""` | Trace points to turn on at startup (`--log`), as for the monitor's `log`: `heart,l1d.*,-l1d.hit`. Some points need a `developer` build. Was `debug_log`, still read. |
+| `debug.startup` | `[]` | Monitor commands to run once the machine is built, before the CPU starts (`--startup`, repeatable): `["rex trace /tmp/rex.txt", "log hal2.* on"]`. A command that fails stops the start; the commands are split on spaces, so a path cannot contain one. `--startup` replaces the config's list. Not run again on a reset or a snapshot load. |
 
 ### [perf]
 
@@ -585,16 +587,16 @@ installer's `ip32prom.image`), `nvram` (the PROM's flash, which holds
 its environment; the DS1687's RAM goes beside it in `<nvram>.rtc`, the
 Octane's 512-byte image, and its clock in `<nvram>.rtc.clock`), `banks`
 (the kit in each of the four DIMM pairs: 32, 64,
-128 or 256 MB, largest first), `serial_port_a`/`serial_port_b`/`serial_log`,
-`headless` (serial console instead of the graphics console and keyboard),
+128 or 256 MB, largest first), `serial_log`,
+`headless` (no keyboard, so a serial console instead of the graphics console),
 `[clock] fixed_mhz` (CP0 Count; the CPU runs at twice it, so 90 MHz is a
-180 MHz O2), `[network]` including `mac` and `mode = "off"` for an unplugged
-Ethernet, `[[port_forward]]`, `nat_subnet`, `[nfs]` and `[[devices]]`
+180 MHz O2), a `net` device for the Ethernet (`mac`, or a `none` device at `ethernet` for an unplugged
+cable), `[[port_forward]]`, `nat_subnet`, `[nfs]` and `[[devices]]`
 (`scsi0` and `scsi1` are its buses). See [the O2 guide](docs/o2-ip32.md). The old
 O2-only spellings (`o2.prom`, `o2.flash`, `o2.ram_mb`, `o2.dimms`,
-`o2.disks`, `o2.serial_port`, `o2.serial_log`, `o2.graphics`, `o2.cpu_mhz`,
+`o2.disks`, `o2.serial_log`, `o2.graphics`, `o2.cpu_mhz`,
 `o2.net`, `o2.forwards`) are deprecated: they are folded into those keys when
-the file is loaded, with a note, and never written back.
+the file is loaded, with one warning line for the whole file, and never written back.
 
 | Key | Default | Values and behavior |
 |---|---|---|
@@ -607,17 +609,16 @@ Used with `machine.profile = "octane_ip30"` (an R10000, R12000 or R14000,
 one or two of them). An Octane is configured by the shared keys: `prom` (the IP30 PROM,
 which overrides the embedded 6.5.30 image; `prom.bin`, then `IP30prom.bin`, is tried when it is left at its default), `nvram` (the
 DS1685's NVRAM, behind IOC3, its clock in `<nvram>.clock`), `banks` (the MB in each HEART bank: 64, 128, 256,
-512, 1024 or 2048, filled from bank 0 with no gap, 8192 in all), `serial_port_a` and
-`serial_port_b`/`serial_log` (IOC3's two ports, the first the console),
+512, 1024 or 2048, filled from bank 0 with no gap, 8192 in all), `serial_log` (the first IOC3 port is the console),
 `headless`, `[clock] fixed_mhz` (CP0 Count; 97.5 for the 195 MHz R10000),
-`[network]`, `[[port_forward]]`, `nat_subnet`, `[[devices]]` (`scsi0` is the internal bus, `scsi1` the external) and `[graphics] board`. See [the Octane guide](docs/octane-ip30.md).
+`[network]`, `[[port_forward]]`, `nat_subnet` and `[[devices]]` (`scsi0` is the internal bus, `scsi1` the external; the board is one too). See [the Octane guide](docs/octane-ip30.md).
 
 | Key | Default | Values and behavior |
 |---|---|---|
 | `octane.flash` | unset | Boot flash file, keeping the PROM's records between runs. Created from `prom` when missing and then used as it is, so delete it after changing `prom`; a file of another size is refused. Unset, the flash is in memory and every start is from `prom`. |
 
 `octane.graphics` is retired: a config that still has it is refused with a
-message naming `[graphics] board`, where the board is now set.
+message saying the board is a `[[devices]]` entry.
 
 Embedded frontends may use `prom_env::prepare_environment` to select boot
 variables and graphics/serial PROM console independently, before constructing a
@@ -642,9 +643,8 @@ the 180 MHz R10000, whose PROM disables them); the Fuel takes exactly
 Fuel uses two banks, Tezro and IP35 brick machines use up to eight, and
 the other profiles use four. Entries beyond the profile's bank count must be 0.
 IP22/IP24 four-bank IRIX 6.5 behavior remains separate from IP28's verified
-two-bank 1 GB layout. Extreme requires IP22. All non-Newport boards require
-`heads=1` and `resolution="guest"`. IP28 IRIX needs IMPACT; its PROM has an
-embedded fallback.
+two-bank 1 GB layout. Extreme requires IP22. An Indy's second Newport head needs a Newport
+main board; an Indigo2 takes it beside any board. IP28 IRIX needs IMPACT; its PROM has an embedded fallback.
 The config validator permits SCSI controller 1 only on the machines with two
 controllers: IP22, the O2, the Octane, the Origin 200, Origin 2000 and Onyx2,
 the Fuel and the Tezro.
@@ -680,40 +680,36 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--jitv2-threads` | jitv2 compile-pool threads (default: one per guest CPU, at most 4, capped by the host's usable CPUs; see jitv2.threads) |
 | `--jitv2-compile MODE` | Where jitv2 compiles: `async` on the pool's threads (default) or `sync` on the CPU thread, so a run executes the same host code every time. One CPU only. Sets `jitv2.compile`. |
 | `--device SPEC` | Place a device: `[NAME:]TYPE[@SLOT][,KEY=VALUE]...`, as a `[[devices]]` entry (`hdd@scsi0/t1,path=irix65.raw`; a value is read as TOML when it parses as one). A named one replaces the file's device of that name. |
-| `--list-slots` | Print every slot on the machine, its aliases, what is in it and what it takes, then exit. |
+| `--list-slots` | Print the machine's slots as a tree, their aliases, what is in each and what it takes, then exit. |
+| `--config-show` | Print the effective config as an iris.toml with only what differs from the machine's defaults, each device at its resolved slot, then exit. |
+| `--config-dump FILE` | Write that file to `FILE`, which must not exist, then exit. |
+| `--tui` | Build the configuration in a terminal UI, then run it (see [HELP.md](HELP.md#building-a-configuration-in-the-terminal)). Opens `--config FILE` when given (a new file when it does not exist); the other options change the first file it opens. Needs a terminal and the `tui` feature. |
 | `--2x` | 2× window scaling for HiDPI/4K monitors |
 | `--headless` | Suppress the standalone window (platform-specific graphics/console behavior, as `headless`; audio unaffected) |
 | `--noaudio` | Disable host audio output, as `no_audio`; graphics is unaffected |
-| `--audio-host <HOST>` | Host audio system: `default`, `pulse`, `wasapi`, `coreaudio` or `null` (overrides `[audio] host`) |
 | `--nfs-dir` | Enable NFS share: path to the directory to export (enables NFS) |
 | `--nat-subnet` | NAT subnet in CIDR notation (e.g. 192.168.5.0/24). Gateway gets .1, guest (IRIX) gets .2. Default: 192.168.0.0/24. |
-| `--net-mode` | Networking backend: "nat" (default, software gateway), "pcap" (bridge onto a real host interface; requires --features pcap), "stream" (a private segment; needs `network.stream`) or "off". |
-| `--pcap-interface` | Host interface to bridge onto in PCAP mode (e.g. eth0, en0). Implies --net-mode pcap. List candidates with --list-net-interfaces. |
 | `--validate` | Check the configuration (parse, settings, files, directories, ports) without starting the machine; exit 0 or 1. See [HELP.md](HELP.md#checking-a-configuration). |
 | `--list-net-interfaces` | Print the host network interfaces libpcap can bridge onto, then exit. Requires a build with --features pcap. |
 | `--no-scsi-deferred-int` | Disable deferred SCSI status interrupts (default: enabled for OpenBSD/NetBSD compatibility). |
 | `--no-write-cache` | Turn every hard disk's write cache off (`write_cache = false` in each `hdd` and `nvme` device): slower, but a host crash loses no completed write. |
 | `--cpu` | Emulated CPU: a family (`r4400`, `r5000`, `r10000`, `r12000`, `r14000`, `r16000`) or a part (`r14000_600`) the machine takes. Overrides `[machine] cpu`. |
 | `--cache MODEL` | Cache model: `auto` (default: `shadow` in a jitv2 build, else `full`), `full` or `shadow`. Overrides `[machine] cache`. The R10000 family is always `shadow`. |
-| `--graphics` | Graphics board: `newport` (default), `xz` (2 GE7 on Indigo2, 4 on Indy), `elan` (4 GE7, Indigo2), `extreme` (8 GE7, Indigo2), `solidimpact`, `highimpact`, `maximpact` (or `impact:solid`, `impact:high`, `impact:max`), `v6`, `v8`, `v10`, `v12` (`vpro:v12` and so on, Octane; `v10` and `v12` on the Fuel, `v12` on the Tezro and Onyx 3000), `ir2`, `ir2:2rm`, `ir2e`, `ir2e:2rm` (Onyx2), `ir3` (Onyx 3000) or `none`. Overrides `[graphics] board`. |
 | `--raster` | VPro, IMPACT and Newport: `cpu` (default) or `wgpu`, the raster unit on the host GPU (`[graphics] raster`; needs a build with the `wgpu` feature). |
 | `--renderer` | What draws the window: `gl` (default) or `wgpu` (`renderer`; needs a build with the `wgpu` feature). |
 | `--gdb-port` | Enable GDB stub on the given TCP port (e.g. --gdb-port 1234). Connect with: target remote localhost:<port> |
 | `--monitor-port` | Monitor console port on 127.0.0.1 (default 8888). Give each iris running at once its own. |
 | `--vnc-password-file FILE` | Ask VNC viewers for the password in FILE (first 8 bytes). Without it, `IRIS_VNC_PASSWORD_FILE` or `IRIS_VNC_PASSWORD` (the password itself) in the environment is used. Sets `vnc.password_file`. |
 | `--vnc [ADDR]` | Serve the screen, keyboard and mouse over VNC on ADDR (`host:port` or a port; default 127.0.0.1:5900). Sets `vnc.listen`. |
-| `--serial-port-a` | Serial channel A (tty2) port on 127.0.0.1 (default 8880). |
-| `--serial-port-b` | Serial channel B (tty1, the console) port on 127.0.0.1 (default 8881). |
-| `--serial-socket-a`, `--serial-socket-b` | Also serve channel A or B on a Unix socket. |
+| `--device serial@PORT,backend=tcp:N` | Serve a serial port; repeat `backend=` for each `tcp:`, `unix:` and `log:` end. |
 | `--keyboard LAYOUT` | Physical host keyboard: `ansi` (default), `iso` or `jis`. Use `jis` for a Japanese keyboard with the PROM's `keybd` set to JP. Sets `keyboard`. |
-| `--serial-log-a`, `--serial-log-b` | Log what the guest sends on channel A or B when it is not the console. |
 | `--device test_device@gio0` | Map the bare-metal test device into GIO expansion slot 0: SIGNATURE, PUTC (guest console → stdout), DUMP (machine state → JSON) and EXIT (terminate with the guest's exit code). Off by default. Its `dump` key says where the machine-state dump goes; `run_config` asks a bare-metal guest for a shorter run, as `time_pct=N,repeats=N,groups=MASK`, any of them. |
 | `--cheritest-dump-hook` | cheritest convention: a guest write to CP0 register 26 dumps machine state. Needs a `test_device` device. Never enable for a normal boot — CP0 26 is ECC on a real R4400 and the PROM writes it during cache init. |
 | `--tftp-dir` | Serve this directory read-only over TFTP at the gateway address, so the PROM can network-boot from it: `boot -f bootp()<file>`. Off when unset. |
 | `--rsh-dir` | Let the guest `rsh <gateway> cat\|dd\|ls\|echo\|pwd` against this directory, read-only, through a built-in rsh server at the gateway (TCP 514). Nothing is executed on the host. Off when unset. |
 | `--perfetto FILE` | Record a Perfetto trace from startup (`perfetto` builds). `--perfetto-cats LIST` (default `all`) and `--perfetto-clock host\|guest` (default `host`) select what and on which timeline. See [docs/perfetto.md](docs/perfetto.md). |
 | `--load-elf` | Load a static ELF32 MSB (big-endian MIPS) binary into RAM before the CPU starts and set PC to its entry point, instead of booting the PROM. For bare-metal test binaries; see also the monitor's `loadelf`. |
-| `--ci` | CI mode: enable the control socket and apply speed-favoring fidelity shortcuts. Hides the window unless --ci-display is set; offscreen graphics remain active unless --headless is explicitly set. |
+| `--ci` | CI mode: enable the control socket and apply speed-favoring fidelity shortcuts. Hides the window unless --ci-display is set; offscreen graphics remain active. |
 | `--ci-socket` | Override the default control-socket path (`iris.sock` in `$TMPDIR`, else `/tmp`; `iris-ci` finds it there only under the same `TMPDIR`). |
 | `--ci-display` | With --ci, keep the Newport window visible for interactive test development (deferred rendering at 10–15 fps). |
 | `--serial-log` | Write every byte the guest emits on its serial console to this file, as `serial_log`. Useful for live tailing during an install. |
@@ -722,14 +718,7 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--clock-fixed-mhz` | Override CP0 Count MHz (default half the part's clock: 75 on an R4400 Indy, 97.5 on the IP28's R10000). IRIX reports twice this rate as CPU MHz, e.g. --clock-fixed-mhz 50. |
 | `--help`, `-h` | Display parser help. |
 
-`--graphics` has visible aliases `--board` and `--graphics-board`.
-Board aliases include `xl`, `gr2`, `gr2_xz`, `gr2-xz`, `gr2_extreme`,
-`gr2-extreme`, `impact:solid`, `solid_impact`, `impact:high`, `high_impact`,
-`impact:max`, `max_impact`, `vpro:v6` and `vpro_v6` (likewise for V8, V10 and
-V12), `ir2:1rm`, `ir2_1rm`, `infinitereality2`, `ir2_2rm`, `ir2x2` and
-`infinitereality3`. TOML board parsing also accepts hyphenated IMPACT, VPro
-and InfiniteReality2 names and `solid`, `high`, `max`, `maximumimpact`;
-canonical values are in the table. A `--config` file named on the command line
+`--graphics BOARD` (and its aliases `--board` and `--graphics-board`) still works, with a warning: it is `--device vpro@graphics,model=v12` for `v12`, and replaces the board a file places. A `--config` file named on the command line
 must exist; the default `iris.toml` may be missing, and the defaults are used.
 See [debug.md](debug.md) for monitor commands and [STORAGE.md](STORAGE.md) for iris-ci; they are runtime tools,
 not Cargo build features.
@@ -791,19 +780,18 @@ mistaken for GUI settings.
 | `GR2_JIT_DISASM` | Any presence prints each GR2 span shader's machine code as it compiles. | [src/dev/gr2/re3_jit/compiler.rs](src/dev/gr2/re3_jit/compiler.rs) |
 | `GR4_JIT_DISASM` | Any presence prints each IMPACT raster shader's machine code as it compiles. | [src/dev/mgras/rss_jit/compiler.rs](src/dev/mgras/rss_jit/compiler.rs) |
 | `IRIS_BAKE_HOOKS` | Any presence bakes callout hook addresses into JIT code (experimental). | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
-| `IRIS_AUDIO_DUMP` | File to record what every sound card plays (HAL2, MACE audio, RAD1, ICE1724) at the card's own rate, before conversion. RAD1 and ICE1724 record only with `[audio]` enabled. The layout is in the module. | [src/dev/audio_dump.rs](src/dev/audio_dump.rs) |
+| `IRIS_AUDIO_DUMP` | File to record what every sound card plays (HAL2, MACE audio, RAD1, ICE1724) at the card's own rate, before conversion. RAD1 and ICE1724 record only with audio enabled. The layout is in the module. | [src/dev/audio_dump.rs](src/dev/audio_dump.rs) |
 | `IRIS_PPMEM_BACKEND` | `mach` backs guest RAM with Mach memory entries instead of POSIX shared memory (macOS), as the App Sandbox build does; for testing that path. | [src/ppmem/map_unix.rs](src/ppmem/map_unix.rs) |
 | `IRIS_CHD_DIFF_DIR` | Redirect CHD diff sidecars; GUI App Store sets a writable container directory. | [src/chd_disk.rs](src/chd_disk.rs) |
 | `IRIS_CRASH_DIAG` | off disables Windows crash handler installation. | [src/crash_diag.rs](src/crash_diag.rs) |
 | `IRIS_CRASH_SELFTEST` | Standalone crash diagnostic self-test selector; deliberately crashes. | [src/main.rs](src/main.rs) |
-| `IRIS_DEBUG_LOG` | Device log specification; applied to developer devlog after machine creation. | [src/main.rs](src/main.rs) |
-| `IRIS_DISPLAY_VERIFY` | 1 checks the boards' "nothing changed" verdicts: a frame IMPACT or VPro would have left standing is composed anyway and compared with the one on screen; a difference is reported on stderr, with a count every 600 checks. For development; it composes every frame. | [src/display/verify.rs](src/display/verify.rs) |
 | `IRIS_ENTRY_PREAMBLE` | 0 turns off jitv2's interrupt check at an externally dispatched entry word (on by default; `j2 entrypre`). | [src/cpu/jitv2/mod.rs](src/cpu/jitv2/mod.rs) |
 | `IRIS_GPRCACHE` | Guest registers a JIT v2 function with a loop keeps in host registers, 0 to 31 (`j2 gprcache`; default 6, 10 on AArch64; gated per machine by `perf.sgiemu_optimizations` in this fork). | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_GPRCACHE_EVERYWHERE` | Presence caches registers in functions without a loop too. For test runs: slower to compile, no faster to run. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_GR2_JIT` | Starting mode of the GR2 span JIT (`gr2-jit` builds): `off` or `0`, `sync` (compile on first use and wait), `async`, `on` or `1` (the default). `gr2 jit` changes it later. | [src/dev/gr2/re3_jit/mod.rs](src/dev/gr2/re3_jit/mod.rs) |
 | `IRIS_GR4_JIT` | Starting mode of the IMPACT raster JIT (`gr4-jit` builds): `off` or `0`, `sync`, `async`, `on` or `1` (the default). `mgras jit` changes it later. | [src/dev/mgras/rss_jit/mod.rs](src/dev/mgras/rss_jit/mod.rs) |
 | `IRIS_GUI_GL` | 1 selects the GUI GL capture path. | [iris-gui/core/src/model/framebuffer.rs](iris-gui/core/src/model/framebuffer.rs) |
+| `IRIS_GUI_DATA_DIR` | A folder to use for the GUI's library and preferences instead of the user's own (testing a front end on a scratch library). | [iris-gui/core/src/model/settings.rs](iris-gui/core/src/model/settings.rs) |
 | `IRIS_HAL2_CAPTURE` | HAL2 host audio capture: a WAV of what the host device is given, at the device's rate. | [src/dev/hal2.rs](src/dev/hal2.rs) |
 | `IRIS_HOSTGL_CALLS` | Substring filter for HostGL call logging (bounded log). | [iris-hostgl/src/service.rs](iris-hostgl/src/service.rs) |
 | `IRIS_HOSTGL_INLINE` | 1 runs the HostGL service on the CPU thread instead of its own (for comparison; the CPU stalls while a buffer replays). | [iris-hostgl/src/lib.rs](iris-hostgl/src/lib.rs) |
@@ -815,7 +803,6 @@ mistaken for GUI settings.
 | `IRIS_IDLE_SLICE_US` | `idle-pause` builds, on a multiprocessor: the longest park in microseconds while every CPU is idle (default 10000); a CPU that ran an interrupt handler or other work wakes the others sooner. | [src/cpu/idle_park.rs](src/cpu/idle_park.rs) |
 | `IRIS_IDLE_WARMUP_SECS` | `idle-pause` builds: seconds after CPU start before idle parking engages (default 60; 0 disables the warm-up). | [src/cpu/idle_park.rs](src/cpu/idle_park.rs) |
 | `IRIS_INTRUN` | Integer interrupt-check coalescing budget for JIT v2 code; also used by offline tools. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs), [src/bin/jitv2_pcp_dump.rs](src/bin/jitv2_pcp_dump.rs) |
-| `IRIS_IP32_RE_TRACE` | Number of O2 rendering-engine primitives to record for `o2 retrace PATH`. | [src/dev/o2gfx.rs](src/dev/o2gfx.rs) |
 | `IRIS_IP32_RE_LAG_US` | Test aid: the O2 rendering engine waits this many microseconds before each memory transfer, as on a host that keeps its thread waiting. Used with `tools/prom-boot-loop.py` to check that the PROM still reaches its menu (see [TESTING.md](TESTING.md#repeated-prom-boots)). | [src/dev/o2gfx.rs](src/dev/o2gfx.rs) |
 | `IRIS_JIT_ARENA_FLUSH_MB` | Treat a code arena as full when it holds this many MiB, so the compile pool switches arenas and retires the oldest often. For testing the arena rotation. | [src/cpu/jitv2/jitv2.rs](src/cpu/jitv2/jitv2.rs) |
 | `IRIS_JIT_PAGES` | Size of JIT v2's page pool in pages (default 4096, at least 16), so the pool recycles page slots often. For testing the recycling. | [src/cpu/jitv2/jitv2.rs](src/cpu/jitv2/jitv2.rs) |
@@ -833,25 +820,19 @@ mistaken for GUI settings.
 | `IRIS_JIT_VERIFY` | 1 or on runs Cranelift's IR verifier on every JIT v2 compile. Already on in unit tests and `--features developer` builds. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_MEM_HELPERS` | Any presence enables the experimental JIT memory-helper path. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_MGRAS_ENGINES` | IMPACT raster engine threads: `1`, `2` or `4` (default 2 on Maximum IMPACT, 1 on the others). More threads split the scanlines without changing what the guest sees. | [src/dev/mgras/mod.rs](src/dev/mgras/mod.rs) |
-| `IRIS_MGRAS_REC` | Record IMPACT bus operations from power-on to this path. | [src/dev/mgras/mod.rs](src/dev/mgras/mod.rs) |
-| `IRIS_MGRAS_TRACE` | Trace IMPACT accesses from power-on to this path (`gputrace` builds). | [src/dev/mgras/mod.rs](src/dev/mgras/mod.rs) |
 | `IRIS_NO_EXIT_ON_POWEROFF` | Any presence prevents process exit on guest power-off/CI quit; set by GUI. | [src/ci.rs](src/ci.rs) |
 | `IRIS_NO_FETCH_VERIFY` | 1 suppresses fetchverify checks in a fetchverify build. | [src/cpu/mips_exec.rs](src/cpu/mips_exec.rs) |
 | `IRIS_NO_IDLE` | Any presence disables idle parking at startup (`idle-pause` builds); `idle on` re-enables it. | [src/cpu/idle_park.rs](src/cpu/idle_park.rs) |
 | `IRIS_NO_INLINE_MEM` | Any presence disables JIT inline memory emission. | [src/cpu/jitv2/codegen.rs](src/cpu/jitv2/codegen.rs) |
 | `IRIS_NO_JIT` | Any presence disables the REX3 shader JIT, the IMPACT raster JIT and the GR2 span JIT; does not select the MIPS engine. | [src/dev/ng1/rex3.rs](src/dev/ng1/rex3.rs), [src/dev/mgras/rss_jit/mod.rs](src/dev/mgras/rss_jit/mod.rs), [src/dev/gr2/re3_jit/mod.rs](src/dev/gr2/re3_jit/mod.rs) |
 | `IRIS_O2_AUDIO_CAPTURE` | O2 host audio capture: a WAV of what the host device is given, at the device's rate. | [src/dev/mace_audio.rs](src/dev/mace_audio.rs) |
-| `IRIS_O2_TRACE` | Trace the O2's rendering engine, GBE and CRIME from power-on to this path (`gputrace` builds). | [src/dev/o2gfx_trace.rs](src/dev/o2gfx_trace.rs) |
 | `IRIS_OCTANE_AUDIO_CAPTURE` | Octane and Onyx2 (RAD1) host audio capture: a WAV of what the host device is given, at the device's rate. | [src/dev/rad1.rs](src/dev/rad1.rs) |
 | `IRIS_ODSY_BACKEND` | `inline` keeps the VPro fragment pipeline's shading and back end (depth, stencil, blend and stores) on the raster thread, with no worker pool. | [src/dev/odyssey/raster_unit.rs](src/dev/odyssey/raster_unit.rs) |
-| `IRIS_ODSY_REC` | Record VPro bus stores, loads and DMA reads from power-on to this path (gzip; replayed by the tests in `src/dev/odyssey/golden/`; `vpro rec` does the same from the monitor). | [src/dev/odyssey/record.rs](src/dev/odyssey/record.rs) |
 | `IRIS_ODSY_SHADER` | `inline` walks and shades VPro filled triangles on the raster thread; the tile workers then only store. | [src/dev/odyssey/raster_unit.rs](src/dev/odyssey/raster_unit.rs) |
-| `IRIS_ODSY_TRACE` | Trace VPro command words, GL commands, bus accesses and DMA descriptors from power-on to this path (`gputrace` builds; `vpro trace` from the monitor). Also traces an offline replay (`VPRO_REPLAY`); a test that replays several sessions adds `.1`, `.2` and so on for the later ones. | [src/dev/odyssey/trace.rs](src/dev/odyssey/trace.rs) |
 | `IRIS_QOS` | HostGL QoS: default/off disables promotion; quiet suppresses logging. | [iris-hostgl/src/qos.rs](iris-hostgl/src/qos.rs) |
 | `IRIS_REX3_GPU_STATS` | Set (any value) to add the costlier Newport GPU-raster telemetry to `rex status`: command generation time per GO and which state-slot words change from one primitive to the next. Read when the GPU raster starts. | [src/dev/ng1/wgpu/resident.rs](src/dev/ng1/wgpu/resident.rs) |
-| `IRIS_REX3_REC` | Record REX3 bus operations from board start to this path (`gputrace` builds). | [src/dev/ng1/rex3_rec.rs](src/dev/ng1/rex3_rec.rs) |
-| `IRIS_REX3_TRACE` | Trace REX3 GFIFO and CPU accesses from board start to this path (`gputrace` builds). | [src/dev/ng1/rex3_trace.rs](src/dev/ng1/rex3_trace.rs) |
 | `IRIS_REX_JIT_PROFILE` | Where the REX3 shader JIT keeps its profile of draw modes between runs, instead of `~/.iris/rex-jit-profile.bin` (`rex-jit` builds). | [src/dev/ng1/rex3_profile.rs](src/dev/ng1/rex3_profile.rs) |
+| `IRIS_SIMD` | `sse4.2` caps the host SIMD level on an x86 host with AVX2: the VPro SIMD kernels run at SSE4.2, and every JIT (MIPS, REX3, IMPACT, GR2) compiles without AVX, FMA or BMI, as on a CPU without AVX2. Only lowers the level; a build for `target-cpu=native` on an AVX2 host keeps AVX2. Unset: the level the CPU has, detected once. | [src/host_simd.rs](src/host_simd.rs) |
 | `IRIS_SNAPSHOT_SKIP_CHECK` | 1 bypasses selected snapshot compatibility checks; diagnostic escape hatch. | [src/machine.rs](src/machine.rs) |
 | `IRIS_SOCKET` | iris-ci default socket override (Unix path or TCP address). | [src/iris_ci_main.rs](src/iris_ci_main.rs) |
 | `IRIS_VNC_PASSWORD` | The VNC password itself (first 8 bytes), used when neither `[vnc] password_file` nor `IRIS_VNC_PASSWORD_FILE` is set. Standalone `iris` only. | [src/vnc/auth.rs](src/vnc/auth.rs) |
@@ -882,7 +863,7 @@ tests, and subprocesses the tests start. A normal run never needs them.
 | `GR2_REPLAY` | Replay input path for opt-in GR2 tests. | [src/dev/gr2/hq2_tests.rs](src/dev/gr2/hq2_tests.rs) |
 | `GR2_REPLAY_OUT` | GR2 replay dump prefix (default gr2replay). | [src/dev/gr2/hq2_tests.rs](src/dev/gr2/hq2_tests.rs) |
 | `GR4_JIT_SWEEP`, `GR4_JIT_SEED` | Widen and reseed the IMPACT raster JIT's key sweep against the interpreter. | [src/dev/mgras/rss_jit_tests.rs](src/dev/mgras/rss_jit_tests.rs) |
-| `IRIS_AUDIO_LOOPBACK` | Real-device audio tests: `<output host>:<capture source>`, the `[audio] host` a card plays through (`default` or `pulse`) and the PulseAudio source that hears the default output (`default:iris_sink.monitor`). Linux; the tests skip when it is unset. | [src/host_audio.rs](src/host_audio.rs) |
+| `IRIS_AUDIO_LOOPBACK` | Real-device audio tests: `<output host>:<capture source>`, the `audio` backend a card plays through (`default` or `pulse`) and the PulseAudio source that hears the default output (`default:iris_sink.monitor`). Linux; the tests skip when it is unset. | [src/host_audio.rs](src/host_audio.rs) |
 | `IRIS_BENCH_ELF`, `IRIS_BENCH_RESULTS` | The benchmark-accuracy test: a rebuilt suite binary instead of `bench/prebuilt/irisbench.elf`, and a directory to collect the parsed results in. | [tests/bench_accuracy.rs](tests/bench_accuracy.rs) |
 | `IRIS_CONST_DUMP` | Presence prints selected disassembly lines in constant-dedup tests. | [src/cpu/jitv2/mod.rs](src/cpu/jitv2/mod.rs) |
 | `IRIS_CONST_MODE` | Select the opt-in constant-dedup codegen test shape. | [src/cpu/jitv2/mod.rs](src/cpu/jitv2/mod.rs) |
@@ -917,13 +898,13 @@ tests, and subprocesses the tests start. A normal run never needs them.
 | `REX3_CORPUS_OUT` | Existing directory, relative to the repository, the ignored REX3 shader-corpus generator writes into. | [src/dev/ng1/rex3_corpus.rs](src/dev/ng1/rex3_corpus.rs) |
 | `REX3_REPLAY` | Recording for the ignored one-file REX3 replay test. `REX3_REPLAY_ENGINE` is `jit` (default), `interp`, or `resident` (the GPU raster, `wgpu`, with `REX3_GPU_BACKEND`); `REX3_REPLAY_LIMIT=<n>` replays the first n records; `REX3_REPLAY_NOCHECK` skips the checkpoints; `REX3_REPLAY_TRACE=<file>` traces the replay; `REX3_REPLAY_STATE=<file>` writes the final register state as TOML; `REX3_REPLAY_OUT=<png>` saves the screen. | [src/dev/ng1/rex3_rec.rs](src/dev/ng1/rex3_rec.rs) |
 | `REX3_RESIDENT_BACKEND` | Test-only resident GPU adapter backend: `auto`, `vulkan`, `dx12`, `metal` or `gl`. The ignored hardware tests require the selected backend and a hardware adapter; this variable does not enable a live renderer. See [TESTING.md](TESTING.md). | [src/dev/ng1/wgpu/resident_tests.rs](src/dev/ng1/wgpu/resident_tests.rs) |
-| `RE_REPLAY`, `RE_SPEED` | O2 rendering-engine traces (`IRIS_IP32_RE_TRACE`, saved with `retrace`) for the ignored replay and replay-speed tests. `RE_REPLAY_PNG` names the replay's image (default `replay.png`); `RE_REPLAY_BUF`, `RE_REPLAY_LOW`, `RE_REPLAY_HALF`, `RE_REPLAY_PX`, `RE_REPLAY_PRELOAD`, `RE_REPLAY_PRELOAD_EVERY` and `RE_GOURAUD` select what it shows and preloads; `RE_SPEED_PASSES` (default 5) the timed passes. | [src/dev/o2gfx.rs](src/dev/o2gfx.rs) |
+| `RE_REPLAY`, `RE_SPEED` | O2 rendering-engine traces (`re rec`) for the ignored replay and replay-speed tests. `RE_REPLAY_PNG` names the replay's image (default `replay.png`); `RE_REPLAY_BUF`, `RE_REPLAY_LOW`, `RE_REPLAY_HALF`, `RE_REPLAY_PX`, `RE_REPLAY_PRELOAD`, `RE_REPLAY_PRELOAD_EVERY` and `RE_GOURAUD` select what it shows and preloads; `RE_SPEED_PASSES` (default 5) the timed passes. | [src/dev/o2gfx.rs](src/dev/o2gfx.rs) |
 | `VPRO_GOLDEN` | `tolerance` lets a VPro golden frame whose hash changed pass inside its stored limits. | [src/dev/odyssey/golden/mod.rs](src/dev/odyssey/golden/mod.rs) |
 | `VPRO_GOLDEN_BLESS`, `VPRO_GOLDEN_SCENE` | The ignored `bless` test requires `VPRO_GOLDEN_BLESS` before replacing reference hashes/images; `VPRO_GOLDEN_SCENE` restricts it to one scene. | [src/dev/odyssey/golden/mod.rs](src/dev/odyssey/golden/mod.rs) |
 | `VPRO_GOLDEN_OUT` | Directory for images of failing golden frames; does not replace the references. | [src/dev/odyssey/golden/mod.rs](src/dev/odyssey/golden/mod.rs) |
 | `VPRO_GPU_TRACE_WAITS` | With the `wgpu` feature: the VPro GPU unit counts its readbacks by the board function that caused them; the replay prints the histogram. | [src/dev/odyssey/wgpu/mod.rs](src/dev/odyssey/wgpu/mod.rs) |
 | `VPRO_PARITY_DIR` | Recording directory for CPU/GPU replay parity tests, default `ignore/recordings/gpu-cases`. | [src/dev/odyssey/golden/replay.rs](src/dev/odyssey/golden/replay.rs) |
-| `VPRO_REPLAY` | Replay input path for one VPro recording; `VPRO_REPLAY_DIR` picks the directory that is replayed otherwise, `VPRO_REPLAY_THREADS=1` replays with the raster and back-end threads running, `VPRO_REPLAY_GPU=1` replays on the GPU raster unit (`wgpu` feature; with `VPRO_REPLAY_LAZY=1` the unit skips the readbacks between checkpoints, to time the GPU path alone), `VPRO_REPLAY_LIMIT=<n>` stops after n records and checks only the checkpoints reached (with `VPRO_REPLAY_DUMP` to see the board there), `VPRO_REPLAY_TICK=<n>` ends a board slice every n stores as a running machine does (on the GPU unit each slice end can submit a batch), `VPRO_REPLAY_WRITES=<file>` logs every write the board makes to guest memory (pixel reads, fences, query results); the report line gives their hash and the final memory hash, to compare two replays, and the time the stores took to draw without the checkpoints' hashing ("(x s drawing)"), to time two builds. `VPRO_GPU=1` puts every VPro test board (the golden scenes among them) on the GPU raster unit. | [src/dev/odyssey/golden/replay.rs](src/dev/odyssey/golden/replay.rs) |
+| `VPRO_REPLAY` | Replay input path for one VPro recording; `VPRO_REPLAY_DIR` picks the directory that is replayed otherwise, `VPRO_REPLAY_THREADS=1` replays with the raster and back-end threads running, `VPRO_REPLAY_GPU=1` replays on the GPU raster unit (`wgpu` feature; with `VPRO_REPLAY_LAZY=1` the unit skips the readbacks between checkpoints, to time the GPU path alone), `VPRO_REPLAY_LIMIT=<n>` stops after n records and checks only the checkpoints reached (with `VPRO_REPLAY_DUMP` to see the board there), `VPRO_REPLAY_TICK=<n>` ends a board slice every n stores as a running machine does (on the GPU unit each slice end can submit a batch), `VPRO_REPLAY_TRACE=<file>` writes the annotated trace of a replay (`gputrace` builds; later sessions of one test get `.1`, `.2`), `VPRO_REPLAY_WRITES=<file>` logs every write the board makes to guest memory (pixel reads, fences, query results); the report line gives their hash and the final memory hash, to compare two replays, and the time the stores took to draw without the checkpoints' hashing ("(x s drawing)"), to time two builds. `VPRO_GPU=1` puts every VPro test board (the golden scenes among them) on the GPU raster unit. | [src/dev/odyssey/golden/replay.rs](src/dev/odyssey/golden/replay.rs) |
 | `VPRO_REPLAY_BLESS`, `VPRO_REPLAY_REQUIRE` | The ignored checkpoint-replacement test requires `VPRO_REPLAY_BLESS`; `VPRO_REPLAY_REQUIRE` makes an empty replay corpus fail instead of skip. | [src/dev/odyssey/golden/replay.rs](src/dev/odyssey/golden/replay.rs) |
 | `VPRO_REPLAY_OUT`, `VPRO_REPLAY_SHOTS`, `VPRO_REPLAY_EVERY` | Save the final replay screen to a PNG, save each checkpoint screen in a directory, or additionally save a screen every N records. | [src/dev/odyssey/golden/replay.rs](src/dev/odyssey/golden/replay.rs) |
 | `VPRO_REPLAY_POOL` | With threaded replay, `<threads>,<tile>` selects the worker count and tile size (default `2,32`). | [src/dev/odyssey/golden/replay.rs](src/dev/odyssey/golden/replay.rs) |
@@ -931,7 +912,7 @@ tests, and subprocesses the tests start. A normal run never needs them.
 | `WGPU_TEST_BACKEND` | wgpu backend for the ignored common-layer GPU tests (default `auto`). | [src/wgpu/tests/mod.rs](src/wgpu/tests/mod.rs) |
 
 `RUST_LOG` configures the host Rust logger (errors only when unset);
-`IRIS_DEBUG_LOG` configures device logging. Standard host variables (`HOME`,
+`--log` configures device logging. Standard host variables (`HOME`,
 `XDG_CACHE_HOME`, `LOCALAPPDATA`, `TMPDIR`, `PATH`, `USER`, `DISPLAY`,
 `WAYLAND_DISPLAY`, `APPIMAGE`, `PROCESSOR_IDENTIFIER`, `SystemRoot`) affect
 platform paths/launch behavior, not guest hardware; `TMPDIR` also places the
@@ -953,7 +934,7 @@ cargo run --release --features gpujit                # enable the graphics JITs 
 cargo run --release --features jitv2,gpujit          # MIPS JIT v2 (experimental; see "JIT compilers")
 cargo run --release --features idle-pause            # park the CPU thread while the guest idles instead of spinning a host core
 cargo run --release --features ci_clock              # synthetic deterministic CP0 Count clock (CI/snapshot validator only; loses realtime desktop timing)
-cargo run --release --features pcap                  # bridge guest networking onto a real host interface via libpcap instead of the built-in NAT gateway. See [network] in iris.toml.
+cargo run --release --features pcap                  # bridge guest networking onto a real host interface via libpcap instead of the built-in NAT gateway. See [NETWORKING.md](NETWORKING.md).
 cargo run -p iris-gui --release                      # the egui front-end, see iris-gui-README.md
 ```
 

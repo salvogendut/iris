@@ -14,6 +14,7 @@ use iris::config::{
     ForwardBind, ForwardProto, GraphicsBoard, MachineConfig, MachineProfile, NetMode, PortForwardConfig,
     ScsiDeviceConfig, ScsiKind, VinoSource, VinoStandard, VALID_BANK_SIZES,
 };
+use iris::devices::BoardConfig;
 use iris::dev::ng1::vc2_timings::NewportResolution;
 
 use super::icons::Icon;
@@ -587,24 +588,24 @@ impl SettingsController {
 
         // Display.
         let mut f = Vec::new();
-        let boards: Vec<GraphicsBoard> =
-            GraphicsBoard::ALL.iter().copied().filter(|b| hardware::board_supported(*b, p)).collect();
-        let board = cfg.graphics_board();
+        let boards = hardware::board_choices(p);
+        let entry = cfg.graphics_entry();
+        let board = entry.as_ref().map(|b| b.model);
         if p == MachineProfile::O2Ip32 {
             f.push(note(Severity::Info, t!("settings-o2-display")));
-        } else {
+        } else if !boards.is_empty() {
             f.push(Field {
                 id: field::BOARD,
                 label: t!("config-graphics-board"),
                 help: None,
                 kind: FieldKind::Choice {
-                    options: boards.iter().map(|b| b.label().to_string()).collect(),
-                    selected: boards.iter().position(|b| *b == board).unwrap_or(0),
+                    options: boards.iter().map(hardware::board_label).collect(),
+                    selected: hardware::board_position(&boards, &entry),
                 },
                 enabled: if boards.len() < 2 { Enabled::No(t!("settings-one-board")) } else { at_power_on() },
             });
         }
-        let newport = hardware::mc_machine(p) && board == GraphicsBoard::Newport && !cfg.headless;
+        let newport = hardware::mc_machine(p) && board == Some(GraphicsBoard::Newport);
         if newport {
             f.push(Field {
                 id: field::RESOLUTION,
@@ -612,24 +613,24 @@ impl SettingsController {
                 help: None,
                 kind: FieldKind::Choice {
                     options: NewportResolution::ALL.iter().map(|r| r.label().to_string()).collect(),
-                    selected: NewportResolution::ALL.iter().position(|r| *r == cfg.graphics.resolution).unwrap_or(0),
+                    selected: NewportResolution::ALL.iter().position(|r| Some(*r) == entry.as_ref().map(|b| b.resolution)).unwrap_or(0),
                 },
                 enabled: at_power_on(),
             });
-            if matches!(p, MachineProfile::Indigo2Ip22) {
-                f.push(Field {
-                    id: field::HEADS,
-                    label: t!("settings-heads"),
-                    help: None,
-                    kind: FieldKind::Choice { options: vec!["1".into(), "2".into()], selected: usize::from(cfg.has_device("newport")) },
-                    enabled: at_power_on(),
-                });
-            }
+        }
+        if matches!(p, MachineProfile::Indigo2Ip22 | MachineProfile::Indigo2Ip28) && !cfg.headless && board.is_some() {
+            f.push(Field {
+                id: field::HEADS,
+                label: t!("settings-heads"),
+                help: None,
+                kind: FieldKind::Choice { options: vec!["1".into(), "2".into()], selected: usize::from(cfg.dual_head()) },
+                enabled: at_power_on(),
+            });
         }
         out.push(Section {
             id: super::ids::settings::DISPLAY,
             title: t!("settings-section-display"),
-            summary: if p == MachineProfile::O2Ip32 { "GBE".into() } else { board.label().to_string() },
+            summary: if p == MachineProfile::O2Ip32 { "GBE".into() } else { hardware::board_label(&entry) },
             icon: Icon::DisplayScale,
             fields: f,
         });
@@ -726,7 +727,7 @@ impl SettingsController {
 
         // Network.
         let modes = net_modes();
-        let mode = cfg.network.mode;
+        let hardware::Ethernet { mode, iface } = hardware::ethernet(cfg);
         let mut f = vec![Field {
             id: field::NET_MODE,
             label: t!("config-net-mode"),
@@ -774,7 +775,7 @@ impl SettingsController {
                     label: t!("settings-pcap-interface"),
                     help: Some(t!("settings-pcap-interface-help")),
                     kind: FieldKind::Text {
-                        value: cfg.network.pcap_interface.clone().unwrap_or_default(),
+                        value: iface.unwrap_or_default(),
                         placeholder: t!("common-auto"),
                         error: None,
                     },
@@ -848,7 +849,8 @@ impl SettingsController {
 
         // Video in: the Indy's VINO input.
         if p == MachineProfile::IndyIp24 {
-            let src = VINO_SOURCES.iter().position(|v| *v == cfg.vino.source).unwrap_or(0);
+            let vino = cfg.vino();
+            let src = VINO_SOURCES.iter().position(|v| *v == vino.source).unwrap_or(0);
             let mut f = vec![
                 Field {
                     id: field::VINO_SOURCE,
@@ -871,17 +873,17 @@ impl SettingsController {
                     help: None,
                     kind: FieldKind::Choice {
                         options: vec![t!("config-vino-ntsc"), t!("config-vino-pal")],
-                        selected: usize::from(cfg.vino.standard == VinoStandard::Pal),
+                        selected: usize::from(vino.standard == VinoStandard::Pal),
                     },
                     enabled: at_power_on(),
                 },
             ];
-            if cfg.vino.source == VinoSource::Camera {
+            if vino.source == VinoSource::Camera {
                 f.push(Field {
                     id: field::VINO_CAMERA,
                     label: t!("config-vino-camera"),
                     help: None,
-                    kind: FieldKind::Number { value: cfg.vino.camera_index as f64, min: 0.0, max: 15.0, step: 1.0, unit: String::new() },
+                    kind: FieldKind::Number { value: vino.camera_index as f64, min: 0.0, max: 15.0, step: 1.0, unit: String::new() },
                     enabled: at_power_on(),
                 });
             }
@@ -1000,7 +1002,7 @@ impl SettingsController {
                     id: field::TOML,
                     label: t!("settings-toml"),
                     help: Some(t!("settings-toml-help")),
-                    kind: FieldKind::Toml { text: crate::model::machines::to_toml(cfg).unwrap_or_default() },
+                    kind: FieldKind::Toml { text: cfg.to_toml(iris::config::Dump::Full).unwrap_or_default() },
                     enabled: at_power_on(),
                 },
             ]
@@ -1317,6 +1319,18 @@ fn set_num<T: PartialEq>(slot: &mut T, v: T) -> bool {
     true
 }
 
+/// Change the video input's source in place; whether it differs.
+fn edit_vino(cfg: &mut MachineConfig, edit: impl FnOnce(&mut iris::config::VinoConfig)) -> bool {
+    let before = cfg.vino();
+    let mut vino = before.clone();
+    edit(&mut vino);
+    let changed = vino != before;
+    if changed {
+        cfg.set_vino(vino);
+    }
+    changed
+}
+
 fn set(cfg: &mut MachineConfig, field: &'static str, value: Value) -> bool {
     let p = cfg.machine.profile;
     // The guest clock's offset: one signed amount per unit, and a reset.
@@ -1445,16 +1459,11 @@ fn set(cfg: &mut MachineConfig, field: &'static str, value: Value) -> bool {
             },
         },
         (field::VINO_SOURCE, Value::Index(i)) => match VINO_SOURCES.get(i) {
-            Some(v) => set_num(&mut cfg.vino.source, v.clone()),
+            Some(v) => edit_vino(cfg, |c| c.source = v.clone()),
             None => false,
         },
-        (field::VINO_STANDARD, Value::Index(i)) => {
-            let v = if i == 1 { VinoStandard::Pal } else { VinoStandard::Ntsc };
-            let changed = v != cfg.vino.standard;
-            cfg.vino.standard = v;
-            changed
-        }
-        (field::VINO_CAMERA, Value::Number(n)) => set_num(&mut cfg.vino.camera_index, n.round().clamp(0.0, 15.0) as _),
+        (field::VINO_STANDARD, Value::Index(i)) => edit_vino(cfg, |c| c.standard = if i == 1 { VinoStandard::Pal } else { VinoStandard::Ntsc }),
+        (field::VINO_CAMERA, Value::Number(n)) => edit_vino(cfg, |c| c.camera_index = n.round().clamp(0.0, 15.0) as _),
         (field::AFFINITY, Value::Bool(b)) => set_num(&mut cfg.perf.thread_affinity, b),
         // A core this host has: 0 to its count less one.
         (field::CPU_CORE, Value::Number(n)) => set_num(&mut cfg.perf.cpu_core, Some(n.round().clamp(0.0, host_cores() as f64 - 1.0) as u32)),
@@ -1489,19 +1498,20 @@ fn set(cfg: &mut MachineConfig, field: &'static str, value: Value) -> bool {
         (field::NVRAM, Value::Text(s)) => replace(&mut cfg.nvram, s),
         (field::NVEEPROM, Value::Text(s)) => replace(&mut cfg.nveeprom, s),
         (field::BOARD, Value::Index(i)) => {
-            let boards: Vec<GraphicsBoard> =
-                GraphicsBoard::ALL.iter().copied().filter(|b| hardware::board_supported(*b, p)).collect();
-            match boards.get(i) {
-                Some(&b) if b != cfg.graphics_board() => {
-                    cfg.graphics.board = Some(b);
+            match hardware::board_choices(p).into_iter().nth(i) {
+                Some(b) if hardware::board_label(&b) != hardware::board_label(&cfg.graphics_entry()) => {
+                    if !p.second_newport_beside(b.as_ref().map(|b| b.model)) {
+                        cfg.set_dual_head(false);
+                    }
+                    cfg.set_graphics(b);
                     true
                 }
                 _ => false,
             }
         }
-        (field::RESOLUTION, Value::Index(i)) => match NewportResolution::ALL.get(i) {
-            Some(&r) if r != cfg.graphics.resolution => {
-                cfg.graphics.resolution = r;
+        (field::RESOLUTION, Value::Index(i)) => match (NewportResolution::ALL.get(i), cfg.graphics_entry()) {
+            (Some(&r), Some(b)) if r != b.resolution => {
+                cfg.set_graphics(Some(BoardConfig { resolution: r, ..b }));
                 true
             }
             _ => false,
@@ -1509,15 +1519,15 @@ fn set(cfg: &mut MachineConfig, field: &'static str, value: Value) -> bool {
         (field::HEADS, Value::Index(i)) => {
             // The second head is a Newport card in a GIO slot.
             let dual = i >= 1;
-            if dual == cfg.has_device("newport") {
+            if dual == cfg.dual_head() {
                 return false;
             }
-            cfg.set_device("newport", dual);
+            cfg.set_dual_head(dual);
             true
         }
         (field::NET_MODE, Value::Index(i)) => match net_modes().get(i) {
-            Some(&m) if m != cfg.network.mode => {
-                cfg.network.mode = m;
+            Some(&m) if m != hardware::ethernet(cfg).mode => {
+                cfg.set_net(m, None);
                 true
             }
             _ => false,
@@ -1532,10 +1542,10 @@ fn set(cfg: &mut MachineConfig, field: &'static str, value: Value) -> bool {
         }
         (field::PCAP_INTERFACE, Value::Text(s)) => {
             let v = (!s.trim().is_empty()).then(|| s.trim().to_string());
-            if v == cfg.network.pcap_interface {
+            if v == hardware::ethernet(cfg).iface {
                 return false;
             }
-            cfg.network.pcap_interface = v;
+            cfg.set_net(NetMode::Pcap, v.as_deref());
             true
         }
         // A value of the wrong kind for the field, or a field with no setter.
@@ -1700,7 +1710,7 @@ mod tests {
             c.apply(action_for(id, v, &[], &[]).expect("an action"), cfg, None).0
         };
         assert!(set(&mut c, &mut cfg, field::VINO_SOURCE, Value::Index(2)));
-        assert_eq!(cfg.vino.source, VinoSource::Camera);
+        assert_eq!(cfg.vino().source, VinoSource::Camera);
         assert!(c.sections(&cfg, false).iter().flat_map(|s| &s.fields).any(|f| f.id == field::VINO_CAMERA));
         assert!(set(&mut c, &mut cfg, field::AFFINITY, Value::Bool(true)));
         assert!(set(&mut c, &mut cfg, field::REX3_CORE, Value::Number(3.0)));

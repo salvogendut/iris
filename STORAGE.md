@@ -64,7 +64,7 @@ Each hard disk has a `write_cache` setting in its `hdd` device. It is the
 WCE bit of the SCSI caching page: whether the disk may tell the guest a write
 is done before the write is on the host's disk. An `nvme` device (as the
 volatile write cache feature) and a Fibre Channel loop disk (an `hdd` at
-`CARD/lN`) take the same key. `--no-write-cache` sets it to `false` for every
+`CARD/loopN`) take the same key. `--no-write-cache` sets it to `false` for every
 `hdd` and `nvme` device.
 
 ```toml
@@ -323,9 +323,8 @@ directory (`$TMPDIR`, else `/tmp`); on Windows it is TCP `127.0.0.1:19851`.
 default only when they run with the same `TMPDIR`; otherwise give both the
 path, `--ci-socket` to iris and `--socket` or `$IRIS_SOCKET` to iris-ci.
 `--ci` hides the host window unless you add `--ci-display`, while keeping
-offscreen graphics alive for screenshots. Explicit `--headless`
-disables Newport graphics. Use `--serial-log FILE` to keep a transcript of the
-IRIX console.
+offscreen graphics alive for screenshots. Use `--serial-log FILE` to keep a
+transcript of the IRIX console.
 
 ```
 cargo run --release --features lightning -- --ci

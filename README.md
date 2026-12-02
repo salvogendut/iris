@@ -103,7 +103,7 @@ boots to a usable system: shell, networking, X11, the works.
   binary); `prom` names a file to run instead
 - Sound on every machine that has it (HAL2, the O2's MACE audio, RAD, ICE1724)
   through the `iris-audio` crate: PulseAudio or PipeWire on Linux, WASAPI on
-  Windows, CoreAudio on macOS, or into a WAV file (`[audio] file`)
+  Windows, CoreAudio on macOS, or into a WAV file (an `audio` entry's `file:PATH`)
 - Cranelift JIT compiler for MIPS to host code (`jitv2`, optional, experimental) with
   persistent compiled-page cache, GPR register caching in loops, and faster FPU/inline paths;
   plus a REX3 draw pipeline of 400+ precompiled specialised draw functions and an
@@ -128,10 +128,13 @@ boots to a usable system: shell, networking, X11, the works.
 - Virtio-serial (multi-port, TCP/Unix sockets) and virtio-9p (a host directory
   the guest mounts) on the Indy, Indigo2, Octane and Tezro, for guests with drivers
 - Headless mode and a CI control socket (`iris-ci`) for automation
-- Optional egui front-end (`iris-gui`) with machine management, a Performance
-  tab for tuning the host cost on small machines, a built-in VNC server, and a
+- Optional desktop front-end with machine management, a Performance tab for
+  tuning the host cost on small machines, a built-in VNC server, and a
   benchmark tab; machines use the CLI TOML schema in isolated folders with
-  relative paths
+  relative paths. Each platform's download carries its own native shell over one
+  shared core: `iris-gtk` (GTK 4) on Linux, `iris-appkit` on macOS and
+  `iris-win32` on Windows. The older egui `iris-gui` still builds from a
+  checkout and runs anywhere
 - DaynaPort SCSI/Link Ethernet (Indy, Indigo2, Octane) and the N64 development
   board (Ultra64, in a GIO slot), both enabled per machine in the config
 - Other guests: Linux (Debian 7, Gentoo), NetBSD and OpenBSD have had SCSI,
@@ -261,8 +264,7 @@ is incomplete; that guide states the limits.
 ### CI control socket and `iris-ci`
 
 Use [STORAGE.md](STORAGE.md#ci-control-socket-and-iris-ci) for Unix/TCP setup,
-commands, serial capture, and scripts. `--ci` keeps offscreen graphics alive
-unless `--headless` is explicitly selected.
+commands, serial capture, and scripts. `--ci` keeps offscreen graphics alive.
 
 ### Scratch volume — file injection without networking
 

@@ -76,7 +76,7 @@ impl SerialConsoleController {
 
     pub(crate) fn apply(&mut self, action: SerialAction, cfg: &iris::config::MachineConfig, notify: Arc<dyn Notify>) {
         match action {
-            SerialAction::Open => self.console = Some(SerialConsole::connect(console_port(cfg), notify)),
+            SerialAction::Open => self.console = console_port(cfg).map(|port| SerialConsole::connect(port, notify)),
             SerialAction::Close => self.console = None,
             SerialAction::SendLine(line) => {
                 if let Some(c) = &self.console {
@@ -98,10 +98,28 @@ impl SerialConsoleController {
         }
     }
 
-    /// A new machine started: an open console reconnects to its listener.
+    /// A new machine started: an open console reconnects to its listener. A headless machine has
+    /// no keyboard and no display, so its console opens.
     pub(crate) fn reconnect(&mut self, cfg: &iris::config::MachineConfig, notify: Arc<dyn Notify>) {
-        if self.console.is_some() {
-            self.console = Some(SerialConsole::connect(console_port(cfg), notify));
+        if self.console.is_some() || cfg.headless {
+            self.console = console_port(cfg).map(|port| SerialConsole::connect(port, notify));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::job::NoWake;
+
+    #[test]
+    fn a_headless_machine_opens_the_serial_console_when_it_starts() {
+        let mut cfg = iris::config::MachineConfig::default();
+        let mut console = SerialConsoleController::default();
+        console.reconnect(&cfg, Arc::new(NoWake));
+        assert!(!console.is_open());
+        cfg.headless = true;
+        console.reconnect(&cfg, Arc::new(NoWake));
+        assert!(console.is_open());
     }
 }

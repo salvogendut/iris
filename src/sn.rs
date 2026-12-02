@@ -14,7 +14,7 @@ use crate::dev::l1::L1;
 use crate::dev::ps2::Ps2Controller;
 use crate::dev::serial_host::CiSerialBackend;
 use crate::dev::widths::{self, access_widths};
-use crate::devlog::{init_devlog, LogModule};
+use crate::devlog::{LogDevice, LogModule};
 use crate::gdb_stub::CpuDebug;
 use crate::gfx_display::GfxDisplay;
 use crate::hptimer::TimerManager;
@@ -740,8 +740,8 @@ pub struct BoardIo {
     pub disc_changer: Option<Arc<dyn DiscChanger>>,
     /// The `scratch = true` volume.
     pub scratch: Option<PathBuf>,
-    /// The graphics board's window, when the product has one.
-    pub display: Option<Arc<dyn GfxDisplay>>,
+    /// The graphics boards' windows, head 0 first.
+    pub displays: Vec<Arc<dyn GfxDisplay>>,
     /// What the graphics board's status bar shows.
     pub status: Option<Arc<crate::status::MachineStatus>>,
     /// IP35 only: per-processor batch hook on a node of several.
@@ -822,7 +822,7 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Machine
             }
         }
         let monitor = Monitor::new();
-        monitor.register_device(init_devlog());
+        monitor.register_device(Arc::new(LogDevice));
         monitor.register_device(Arc::new(crate::cpu::cpu_monitor::CpuMonitor::new(cpus.clone())));
         if let Some(status) = &io.status {
             monitor.register_device(status.clone());
@@ -976,8 +976,8 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Worksta
     fn set_lifecycle(&mut self, state: GuestState) {
         self.lifecycle = state;
     }
-    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>> {
-        self.io.display.clone()
+    fn display(&self, n: usize) -> Option<Arc<dyn GfxDisplay>> {
+        self.io.displays.get(n).cloned()
     }
     // The chips and node memory keep no saved state, so a snapshot would not restore the machine.
     fn snapshot_refusal(&self) -> Option<String> {

@@ -473,12 +473,6 @@ impl ScsiDevice {
             data[8..16].copy_from_slice(&self.identity.vendor);
             data[16..32].copy_from_slice(&self.identity.product);
             data[32..36].copy_from_slice(&self.identity.revision);
-
-            /*println!("SCSI: INQUIRY LUN={} AllcLen={} Type={:02x} Vendor={} Product={} Rev={}",
-                lun, alloc_len, data[0],
-                String::from_utf8_lossy(&data[8..16]),
-                String::from_utf8_lossy(&data[16..32]),
-                String::from_utf8_lossy(&data[32..36]))*/
         } else {
             // SPC-2 8.2.5: PQ=011b (device server not capable of supporting a physical
             // device on this LUN), PDT=0x1F (unknown/no device type). Linux's
@@ -1157,6 +1151,7 @@ impl ScsiDevice {
         let format = cdb[2] & 0x0F;
         let alloc_len = alloc_len_10(cdb);
 
+        // TOC LBAs use physical CD sectors, independent of the current logical block size.
         let lead_out = (self.size() / self.phys_block_size) as u32;
         let (control, starts): (u8, &[u32]) = match self.media.node_mut().audio_cd() {
             Some(disc) => (0x10, &disc.starts),
@@ -1290,7 +1285,6 @@ impl ScsiDevice {
     /// (drives power on as HDD to support older SGI systems that can't boot from CD).
     /// Block size is NOT changed — that is controlled by MODE SELECT only.
     fn exec_sgi_hd2cdrom(&mut self, _cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
-        //eprintln!("SCSI SGI_HD2CDROM: no-op");
         Ok(ScsiResponse { status: 0x00, data: vec![] })
     }
 
@@ -1389,7 +1383,7 @@ impl ScsiTarget for ScsiDevice {
             scsi_cmd::SGI_EJECT => self.exec_sgi_eject(&req.cdb)?,
             scsi_cmd::SGI_HD2CDROM => self.exec_sgi_hd2cdrom(&req.cdb)?,
             _ => {
-                eprintln!("SCSI: Unimplemented command {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
+                crate::notice!(req.cdb[0], "SCSI: Unimplemented command {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
                 self.check_condition(0x05, 0x20, 0x00) // Illegal Request: Invalid Command Operation Code
             }
         };

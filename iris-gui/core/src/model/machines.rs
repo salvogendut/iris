@@ -77,35 +77,6 @@ pub fn read(path: &Path) -> Result<MachineConfig, String> {
     parse(&text).map_err(|e| file_error(path, e))
 }
 
-/// The TOML a machine is saved as. Keys the config left to the machine are
-/// left out, so they keep their meaning after a reload: an automatic
-/// `[jitv2] threads` (one per guest CPU, fewer on a small host), and
-/// `banks` when not chosen and
-/// still at the generic default (the Tezro and IP35 machines then fit their
-/// own memory, as the core does for an unset `banks`).
-pub fn to_toml(cfg: &MachineConfig) -> Result<String, String> {
-    // Through text: `toml::Table::try_from` refuses the integer-keyed maps
-    // (`[scsi.N]`) that the document writer accepts.
-    let text = toml::to_string_pretty(&cfg.for_writing()).map_err(|e| e.to_string())?;
-    let unset_banks = !cfg.banks_set && cfg.banks == MachineConfig::default().banks;
-    if !unset_banks && cfg.jitv2_threads_set {
-        return Ok(text);
-    }
-    let mut table: toml::Table = toml::from_str(&text).map_err(|e| e.to_string())?;
-    if unset_banks {
-        table.remove("banks");
-    }
-    if !cfg.jitv2_threads_set {
-        if let Some(toml::Value::Table(jit)) = table.get_mut("jitv2") {
-            jit.remove("threads");
-            if jit.is_empty() {
-                table.remove("jitv2");
-            }
-        }
-    }
-    toml::to_string_pretty(&table).map_err(|e| e.to_string())
-}
-
 /// A file that couldn't be read or written, as shown to the user.
 pub fn file_error(path: &Path, error: impl std::fmt::Display) -> String {
     t!("machines-file-error", path = path.display(), error = error.to_string())
@@ -136,7 +107,7 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
     visit(&mut cfg.nvram);
     visit(&mut cfg.nveeprom);
     for path in [
-        &mut cfg.octane.flash, &mut cfg.graphics.flash,
+        &mut cfg.octane.flash,
         &mut cfg.origin200.flash, &mut cfg.origin200.controller_store, &mut cfg.origin200.io_prom,
         &mut cfg.origin2000.flash, &mut cfg.origin2000.controller_store, &mut cfg.origin2000.io_prom,
         &mut cfg.onyx2.flash, &mut cfg.onyx2.controller_store, &mut cfg.onyx2.io_prom,
@@ -144,18 +115,11 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
         &mut cfg.tezro.flash, &mut cfg.tezro.l1_log,
         &mut cfg.origin3200.flash, &mut cfg.origin3200.l1_log,
         &mut cfg.onyx3000.flash, &mut cfg.onyx3000.l1_log,
-        &mut cfg.serial_log_a, &mut cfg.serial_log_b,
-        &mut cfg.serial_socket_a, &mut cfg.serial_socket_b,
         &mut cfg.vnc.password_file,
     ] {
         if let Some(path) = path { visit(path); }
     }
     visit(&mut cfg.virtio_9p.path);
-    if let Some(file) = &mut cfg.audio.file {
-        let mut path = file.to_string_lossy().into_owned();
-        visit(&mut path);
-        *file = path.into();
-    }
     for port in &mut cfg.virtio_serial.ports {
         if let Some(path) = &mut port.socket { visit(path); }
     }
@@ -184,9 +148,26 @@ pub fn visit_paths(cfg: &mut MachineConfig, mut visit: impl FnMut(&mut String)) 
             DeviceModel::Nvme(n) => visit(&mut n.path),
             DeviceModel::TestDevice(t) => t.dump.iter_mut().for_each(&mut visit),
             DeviceModel::Virtio9p(v) => visit(&mut v.path),
-            DeviceModel::Serial(s) => visit(&mut s.path),
+            DeviceModel::Serial(s) => {
+                visit(&mut s.path);
+                for end in &mut s.backend {
+                    if let Some((kind, path)) = end.split_once(':').filter(|(k, _)| matches!(*k, "unix" | "log")) {
+                        let mut path = path.to_string();
+                        visit(&mut path);
+                        *end = format!("{kind}:{path}");
+                    }
+                }
+            }
             DeviceModel::VirtioSerial(v) => v.ports.iter_mut().filter_map(|p| p.socket.as_mut()).for_each(&mut visit),
-            DeviceModel::XioBoard(_) | DeviceModel::PciBridge | DeviceModel::Ice1724 | DeviceModel::Qla2200 | DeviceModel::Ultra64 | DeviceModel::Newport | DeviceModel::Graphics => {}
+            DeviceModel::Board(b) => b.flash.iter_mut().for_each(&mut visit),
+            DeviceModel::Audio(a) => {
+                if let Some(path) = a.backend.strip_prefix("file:") {
+                    let mut path = path.to_string();
+                    visit(&mut path);
+                    a.backend = format!("file:{path}");
+                }
+            }
+            DeviceModel::Net(_) | DeviceModel::Camera(_) | DeviceModel::XioBoard(_) | DeviceModel::PciBridge | DeviceModel::Ice1724 | DeviceModel::Qla2200 | DeviceModel::Ultra64 | DeviceModel::Empty | DeviceModel::Keyboard => {}
         }
     }
     if let Some(nfs) = &mut cfg.nfs {
@@ -236,7 +217,7 @@ pub fn make_relative(cfg: &mut MachineConfig, dir: &Path) -> Result<(), String> 
 pub fn save(root: &Path, name: &str, cfg: &mut MachineConfig) -> Result<(), String> {
     let dir = directory(root, name)?;
     make_relative(cfg, &dir)?;
-    let text = to_toml(cfg)?;
+    let text = cfg.to_toml(iris::config::Dump::Full)?;
     std::fs::create_dir_all(dir.join("disks")).map_err(|e| e.to_string())?;
     write(&config_path(root, name)?, &text)
 }
@@ -604,9 +585,8 @@ pub(crate) mod tests {
         }
         cfg.jitv2.cache_dir = dir.join("jit-cache").to_string_lossy().into_owned();
         cfg.ci_socket = "tcp:127.0.0.1:19851".into();
-        cfg.debug.debug_log = "scsi=debug,cpu=warn".into();
-        cfg.network.pcap_interface = Some("\\Device\\NPF_{example}".into());
-        cfg.network.mac = Some("08:00:69:12:34:56".into());
+        cfg.debug.log = "scsi,l1d.*,-l1d.hit".into();
+        cfg.set_net_end(iris::config::NetDevice::of(iris::config::NetMode::Pcap, Some("\\Device\\NPF_{example}"), Some("08:00:69:12:34:56".into())));
         save(&root.0, "Indigo2 IP28", &mut cfg).unwrap();
         let path = config_path(&root.0, "Indigo2 IP28").unwrap();
         let back = read(&path).unwrap();
@@ -618,9 +598,8 @@ pub(crate) mod tests {
         assert_eq!(back.nvram, "nvram.bin");
         assert_eq!(back.nveeprom, "nveeprom.bin");
         assert_eq!(back.ci_socket, "tcp:127.0.0.1:19851");
-        assert_eq!(back.debug.debug_log, cfg.debug.debug_log);
-        assert_eq!(back.network.pcap_interface, cfg.network.pcap_interface);
-        assert_eq!(back.network.mac, cfg.network.mac);
+        assert_eq!(back.debug.log, cfg.debug.log);
+        assert_eq!(back.net_end(), cfg.net_end());
         assert_eq!(back.nfs.as_ref().unwrap().shared_dir, root.0.join("shared").to_string_lossy());
         assert_eq!(back.serial_log.as_deref(), Some("console.log"));
         assert!(dir.join("disks").is_dir());
@@ -636,7 +615,7 @@ pub(crate) mod tests {
         let nvme = iris::config::NvmeConfig { path: dir.join("disk.raw").to_string_lossy().into_owned(), ..Default::default() };
         cfg.devices.push(iris::devices::ConfiguredDevice::new("pci_slot", iris::devices::DeviceModel::Nvme(nvme)));
         cfg.machine.profile = iris::config::MachineProfile::Origin3200Ip35;
-        cfg.devices.push(iris::devices::ConfiguredDevice::new("xio15/pci0/1/l1", iris::devices::DeviceModel::Scsi(iris::config::ScsiDeviceConfig {
+        cfg.devices.push(iris::devices::ConfiguredDevice::new("xio15/pci0/1/loop1", iris::devices::DeviceModel::Scsi(iris::config::ScsiDeviceConfig {
             path: dir.join("fc.raw").to_string_lossy().into_owned(), ..Default::default()
         })));
         cfg.virtio_serial.ports.push(iris::config::VirtioSerialPort {
@@ -657,13 +636,30 @@ pub(crate) mod tests {
         let dir = directory(&root.0, "octane").unwrap();
         let mut cfg = MachineConfig::default();
         cfg.virtio_9p.path = dir.join("share").to_string_lossy().into_owned();
-        cfg.audio.file = Some(dir.join("out.wav"));
+        cfg.set_audio(iris::config::AudioConfig { file: Some(dir.join("out.wav")), ..Default::default() });
         cfg.vnc.password_file = Some(dir.join("vnc.pass").to_string_lossy().into_owned());
         save(&root.0, "octane", &mut cfg).unwrap();
         let back = read(&config_path(&root.0, "octane").unwrap()).unwrap();
         assert_eq!(back.virtio_9p.path, "share");
-        assert_eq!(back.audio.file.as_deref(), Some(Path::new("out.wav")));
+        assert_eq!(back.audio().file.as_deref(), Some(Path::new("out.wav")));
         assert_eq!(back.vnc.password_file.as_deref(), Some("vnc.pass"));
+    }
+
+    /// What an older iris-gui saved in every machine (`[vino]`, `[network] mode` and `[audio]` at their defaults) still loads, says
+    /// nothing, and is saved in the new form; set values become the entries at the ports.
+    #[test]
+    fn a_config_saved_by_the_older_gui_still_loads() {
+        let saved = "[vino]\nsource = \"off\"\nstandard = \"ntsc\"\ncamera_index = 0\n[network]\nmode = \"nat\"\n[audio]\nhost = \"default\"\nprebuf_ms = 20\n";
+        let cfg = parse(saved).unwrap();
+        assert!(cfg.devices.iter().all(|d| !matches!(d.device, DeviceModel::Net(_) | DeviceModel::Camera(_) | DeviceModel::Audio(_))));
+        let text = cfg.to_toml(iris::config::Dump::Full).unwrap();
+        assert!(!text.contains("[vino]") && !text.contains("[audio]") && !text.contains("mode ="), "{text}");
+
+        let set = parse(&format!("{saved}\n").replace("\"off\"", "\"camera\"").replace("\"nat\"\n", "\"pcap\"\npcap_interface = \"eth0\"\n").replace("\"default\"", "\"null\"")).unwrap();
+        let back = parse(&set.to_toml(iris::config::Dump::Full).unwrap()).unwrap();
+        assert_eq!(back.net_end().backend, "pcap:eth0");
+        assert_eq!(back.vino().source, iris::config::VinoSource::Camera);
+        assert_eq!(back.audio().host, iris::config::AudioHost::Null);
     }
 
     /// `banks` a config left unset stays unset across a save, so a Tezro
@@ -733,7 +729,7 @@ pub(crate) mod tests {
             std::fs::write(config_path(&root.0, "indy").unwrap(), text).unwrap();
             let cfg = read(&config_path(&root.0, "indy").unwrap()).unwrap();
             assert!(cfg.has_device(card), "{card}");
-            assert!(to_toml(&cfg).unwrap().contains(&format!("type = \"{card}\"")), "{card}: saved as the card");
+            assert!(cfg.to_toml(iris::config::Dump::Full).unwrap().contains(&format!("type = \"{card}\"")), "{card}: saved as the card");
         }
     }
 

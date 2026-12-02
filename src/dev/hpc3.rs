@@ -3,7 +3,7 @@ use parking_lot::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::fs::File;
 use std::io::Write as IoWrite;
-use crate::devlog::{LogModule, devlog_mask};
+use crate::devlog::{devlog_on, LogModule};
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, BusDevice, Device, DmaClient, DmaStatus, Resettable, RxRoom, Saveable};
 use crate::snapshot::{get_field, u32_slice_to_toml, load_u32_slice, toml_u32, toml_bool, hex_u32};
 use crate::config::{AudioConfig, NetworkConfig, RtcOffset};
@@ -18,6 +18,11 @@ use crate::dev::ioc::IocInterrupt;
 use crate::dev::hal2::Hal2;
 use crate::hptimer::TimerManager;
 use crate::exp::eval_const_expr;
+
+/// The `pdma.*` trace points, one per channel in channel order: `hal0`..`hal7`, `scsi0`, `scsi1`, `enet0`, `enet1`.
+pub const PDMA_EVENTS: &[&str] = &[
+    "hal0", "hal1", "hal2", "hal3", "hal4", "hal5", "hal6", "hal7", "scsi0", "scsi1", "enet0", "enet1",
+];
 
 pub const HPC3_BASE: u32 = 0x1FB80000;
 pub const HPC3_SIZE: u32 = 0x00080000; // 512KB
@@ -384,10 +389,6 @@ struct PdmaChannel {
     /// CPU reads of the CBP register: how often a driver polls the DMA
     /// position (a ring with no end-of-descriptor interrupts is refilled so).
     cbp_polls: u64,
-    /// The last CBP reads: (microseconds since the first, value, bytes the
-    /// device had read by then), for `pdma polls N`.
-    cbp_log: std::collections::VecDeque<(u64, u32, u64)>,
-    cbp_log_t0: Option<std::time::Instant>,
     /// Device reads when the guest last read CBP, and when.
     reads_at_poll: u64,
     last_poll: Option<std::time::Instant>,
@@ -456,8 +457,6 @@ impl PdmaChannel {
             dev_reads: 0,
             dev_writes: 0,
             cbp_polls: 0,
-            cbp_log: std::collections::VecDeque::new(),
-            cbp_log_t0: None,
             reads_at_poll: 0,
             last_poll: None,
             width_16: false,
@@ -469,9 +468,9 @@ impl PdmaChannel {
         (self.ctrl & self.active_mask) != 0
     }
 
-    /// True if this channel's bit is set in the pdma log mask.
+    /// True if this channel's `pdma` trace point is on.
     fn log_active(&self) -> bool {
-        (devlog_mask(LogModule::Pdma) >> self.id) & 1 != 0
+        devlog_on(LogModule::Pdma, 1 << self.id)
     }
 
 fn start_transaction(&mut self) {
@@ -974,10 +973,7 @@ impl PdmaChannelOps for PbusDmaOps {
                 chan.cbp_polls += 1;
                 chan.reads_at_poll = chan.dev_reads;
                 chan.last_poll = Some(std::time::Instant::now());
-                let t0 = *chan.cbp_log_t0.get_or_insert_with(std::time::Instant::now);
-                if chan.cbp_log.len() == 64 { chan.cbp_log.pop_front(); }
-                let entry = (t0.elapsed().as_micros() as u64, chan.cbp, chan.dev_reads * 4);
-                chan.cbp_log.push_back(entry);
+                if chan.log_active() { dlog_dev!(LogModule::Pdma, "PDMA[{}]: CBP read {:08x}, device has read {} bytes", chan.id, chan.cbp, chan.dev_reads * 4); }
                 chan.cbp
             }
             HPC3_PDMA_NBDP => chan.nbdp,
@@ -1315,6 +1311,8 @@ impl Hpc3 {
     /// The board's slots: the HPC3 and its SCSI channels, narrow buses.
     pub fn slots(s: &mut Vec<crate::topology::MachineSlot>, guinness: bool) {
         crate::topology::fixed_slot(s, "hpc3", "hpc3", &[]);
+        crate::topology::open_slot(s, "hpc3/ethernet", &[crate::topology::DeviceFamily::Net], &["ethernet"]);
+        crate::topology::open_slot(s, "hpc3/audio", &[crate::topology::DeviceFamily::Audio], &["audio"]);
         for c in 0..Self::scsi_channels(guinness) {
             crate::topology::scsi_bus_slots(s, &Self::scsi_at(c).to_string(), "wd33c93a", 7);
         }
@@ -1652,15 +1650,6 @@ impl Device for Hpc3 {
                         } else { "" };
                         writeln!(writer, "  [{:2}] {:8}: Active={} CBP={:08x} NBDP={:08x} BC={:08x} CRBDP={:08x} Endian={}{} CTRL={:02x} reads={} writes={} cbp_polls={}",
                             i, type_str, c.is_active(), c.cbp, c.nbdp, c.bc, c.crbdp, if c.endian { "Little" } else { "Big" }, dir_str, c.ctrl, c.dev_reads, c.dev_writes, c.cbp_polls).unwrap();
-                    }
-                    return Ok(());
-                }
-                "polls" => {
-                    let ch: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let c = self.pdma_channels.get(ch).ok_or("pdma polls: no such channel")?.lock();
-                    writeln!(writer, "last CBP reads on channel {} (us, CBP, bytes read by the device):", ch).unwrap();
-                    for (t, v, b) in c.cbp_log.iter() {
-                        writeln!(writer, "  {:>12} {:08x} {}", t, v, b).unwrap();
                     }
                     return Ok(());
                 }
@@ -2035,9 +2024,6 @@ impl BusDevice for Hpc3 {
             let reg = offset % 0x2000;
             let val = self.pdma_ops[idx].read(&mut self.pdma_channels[idx].lock(), reg);
             dlog_dev!(LogModule::Hpc3, "HPC3: Read PDMA addr {:08x} = {:08x}", addr, val);
-//            if idx == 0 {
-                //eprintln!("HPC3: PDMA[0] read reg={:04x} val={:08x}", reg, val);
-            //}
             return BusRead32::ok(val);
         }
 
