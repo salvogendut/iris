@@ -3417,7 +3417,7 @@ impl MachineConfig {
         self.graphics.heads = None;
         self.graphics.resolution = None;
         self.graphics.flash = None;
-        self.impact.gfx = None;
+        self.impact = None;
         self.graphics.newport_mode = None;
         self.devices.retain(|d| !matches!(d.device, DeviceModel::Board(_) | DeviceModel::Keyboard)
             && d.at.as_deref() != Some("graphics"));
