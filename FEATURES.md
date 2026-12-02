@@ -490,7 +490,7 @@ Omit `[nfs]` to disable the share; the default forward list is empty.
 
 | Key | Default | Values and behavior |
 |---|---|---|
-| `vino.source` | `off` | off, test_pattern, camera, black. |
+| `vino.source` | `off` | `off` disconnects the IndyCam on D1. `test_pattern`, `camera` and `black` attach it. The on-board analog decoder remains accessible. |
 | `vino.standard` | `ntsc` | ntsc (60 fields/s) or pal (50 fields/s). |
 | `vino.camera_index` | `0` | Host camera index; meaningful only for source=camera. |
 

@@ -156,7 +156,7 @@ pub mod i2c_ctrl {
     pub const NACK: u32        = 1 << 5; // r: 1=no acknowledge received
     // bit 6 reserved
     pub const BUS_ERR: u32     = 1 << 7; // r: 1=bus error (arbitration lost)
-    pub const MASK: u32        = 0xB7;   // writable bits
+    pub const WRITABLE: u32    = NOT_IDLE | READ | HOLD_BUS;
 }
 
 // ─── I2C data register (offset 0x0020) ───────────────────────────────────────
@@ -312,6 +312,7 @@ struct VinoState {
     int_status: u32,
     i2c_ctrl:   u32,
     i2c_data:   u32,
+    i2c_data_pending: bool, // data staged before START
     channels:   [ChannelState; 2],
     dmsd:       Saa7191,  // Philips SAA7191B on the VINO I2C bus (addr 0x8A/0x8B)
     cdmc:       Cdmc,     // SGI IndyCam controller on the same bus (addr 0x56/0x57)
@@ -325,9 +326,33 @@ impl Default for VinoState {
             int_status: 0,
             i2c_ctrl:   0,
             i2c_data:   0,
+            i2c_data_pending: false,
             channels:   [ChannelState::default(), ChannelState::default()],
             dmsd:       Saa7191::new(),
             cdmc:       Cdmc::new(),
+        }
+    }
+}
+
+impl VinoState {
+    fn i2c_send(&mut self, camera_attached: bool) {
+        let data = self.i2c_data as u8;
+        if self.dmsd.is_active() {
+            self.dmsd.i2c_write(data);
+        } else if camera_attached && self.cdmc.is_active() {
+            self.cdmc.i2c_write(data);
+        } else {
+            // Address phase. The analog decoder is on the board, the CDMC
+            // lives in the detachable camera on D1.
+            self.dmsd.i2c_write(data);
+            if camera_attached {
+                self.cdmc.i2c_write(data);
+            }
+        }
+        if self.dmsd.is_active() || (camera_attached && self.cdmc.is_active()) {
+            self.i2c_ctrl &= !i2c_ctrl::NACK;
+        } else {
+            self.i2c_ctrl |= i2c_ctrl::NACK;
         }
     }
 }
@@ -1114,78 +1139,32 @@ impl Vino {
             reg::INTR_STATUS => Self::intr_status_w(&mut st, &irq, val),
             reg::I2C_CONTROL => {
                 let prev = st.i2c_ctrl;
-                st.i2c_ctrl = val & i2c_ctrl::MASK;
-
-                if prev & i2c_ctrl::NOT_IDLE != 0 && val & i2c_ctrl::NOT_IDLE == 0 {
-                    // NOT_IDLE cleared → STOP condition.  Reset both devices
-                    // since either (or neither) could have been the target.
+                st.i2c_ctrl = (val & i2c_ctrl::WRITABLE) | (prev & i2c_ctrl::NACK);
+                if val & i2c_ctrl::NOT_IDLE == 0 {
                     st.dmsd.i2c_stop();
                     st.cdmc.i2c_stop();
-                } else if val & i2c_ctrl::NOT_IDLE != 0
-                    && (val & i2c_ctrl::READ != 0
-                        || prev & i2c_ctrl::NOT_IDLE == 0)
-                {
-                    // Transfer request. Two cases:
-                    //   (a) NOT_IDLE just transitioned clear→set (start of
-                    //       transaction). Send the current I2C_DATA byte as
-                    //       the slave-address byte.
-                    //   (b) READ direction. The READ bit being set means the
-                    //       caller wants to read the next byte from the slave
-                    //       (driver writes NOT_IDLE|READ for every byte it
-                    //       wants to receive). Always re-fire even if
-                    //       NOT_IDLE was already set.
-                    //
-                    // Mid-write streaming is handled by the I2C_DATA write
-                    // path below; we must not re-fire here when NOT_IDLE was
-                    // already set in write direction, otherwise every kernel
-                    // I2C_DATA write would be sent twice (once by I2C_DATA,
-                    // once by the I2C_CONTROL poll/re-arm that follows).
-                    if val & i2c_ctrl::READ != 0 {
-                        let byte = if st.dmsd.is_active() {
-                            st.dmsd.i2c_read()
-                        } else if st.cdmc.is_active() {
-                            st.cdmc.i2c_read()
-                        } else {
-                            0
-                        };
-                        st.i2c_data = byte as u32;
+                    st.i2c_ctrl &= !i2c_ctrl::NACK;
+                    st.i2c_data_pending = false;
+                } else if val & i2c_ctrl::READ != 0 {
+                    st.i2c_data = if st.dmsd.is_active() {
+                        st.dmsd.i2c_read() as u32
+                    } else if self.has_source() && st.cdmc.is_active() {
+                        st.cdmc.i2c_read() as u32
                     } else {
-                        let data = st.i2c_data as u8;
-                        let saa_active  = st.dmsd.is_active();
-                        let cdmc_active = st.cdmc.is_active();
-                        if saa_active  { st.dmsd.i2c_write(data); }
-                        if cdmc_active { st.cdmc.i2c_write(data); }
-                        if !saa_active && !cdmc_active {
-                            st.dmsd.i2c_write(data);
-                            st.cdmc.i2c_write(data);
-                        }
-                    }
-                    // Transfer completes instantly (no real I2C bus timing)
-                    st.i2c_ctrl &= !i2c_ctrl::XFER_BUSY;
+                        st.i2c_ctrl |= i2c_ctrl::NACK;
+                        0xff // no slave drives SDA
+                    };
+                } else if prev & i2c_ctrl::NOT_IDLE == 0 && st.i2c_data_pending {
+                    st.i2c_send(self.has_source());
+                    st.i2c_data_pending = false;
                 }
             }
-            reg::I2C_DATA    => {
+            reg::I2C_DATA => {
                 st.i2c_data = val & i2c_data::MASK;
-                // If the bus is currently active (NOT_IDLE set), each
-                // I2C_DATA write triggers a byte transfer. IRIX 5.3 vino
-                // driver writes I2C_CONTROL once at start (NOT_IDLE |
-                // HOLD_BUS) and then streams bytes via I2C_DATA, polling
-                // I2C_CONTROL.XFER_BUSY between writes. Without this, only
-                // the very first byte (the one written immediately before
-                // the I2C_CONTROL.NOT_IDLE write) ever reaches the slave.
-                if st.i2c_ctrl & i2c_ctrl::NOT_IDLE != 0
-                    && st.i2c_ctrl & i2c_ctrl::READ == 0
-                {
-                    let data = st.i2c_data as u8;
-                    let saa_active  = st.dmsd.is_active();
-                    let cdmc_active = st.cdmc.is_active();
-                    if saa_active  { st.dmsd.i2c_write(data); }
-                    if cdmc_active { st.cdmc.i2c_write(data); }
-                    if !saa_active && !cdmc_active {
-                        st.dmsd.i2c_write(data);
-                        st.cdmc.i2c_write(data);
-                    }
-                    st.i2c_ctrl &= !i2c_ctrl::XFER_BUSY;
+                if st.i2c_ctrl & i2c_ctrl::NOT_IDLE == 0 {
+                    st.i2c_data_pending = true;
+                } else if st.i2c_ctrl & i2c_ctrl::READ == 0 {
+                    st.i2c_send(self.has_source());
                 }
             }
             _ => {
@@ -1819,17 +1798,49 @@ mod tests {
         i2c_stop(vino);
     }
 
+    fn test_camera() -> Arc<dyn VideoSource> {
+        use crate::video_source::{TestPatternSource, VideoStandard};
+        Arc::new(TestPatternSource::new(VideoStandard::Ntsc))
+    }
+
+    #[test]
+    fn only_d1_supplies_the_camera_controller() {
+        let vino = Vino::new();
+        vino.set_source_d0(test_camera());
+        i2c_byte_write(&vino, i2c_addr::CDMC);
+        assert_ne!(vino.read_reg(reg::I2C_CONTROL) & i2c_ctrl::NACK, 0);
+        assert_eq!(i2c_byte_read(&vino), 0xff);
+        i2c_stop(&vino);
+
+        i2c_byte_write(&vino, i2c_addr::DMSD);
+        assert_eq!(vino.read_reg(reg::I2C_CONTROL) & i2c_ctrl::NACK, 0);
+        i2c_stop(&vino);
+
+        // A control-first driver starts the bus before writing the address.
+        vino.set_source(test_camera());
+        vino.write_reg(reg::I2C_CONTROL, i2c_ctrl::NOT_IDLE | i2c_ctrl::HOLD_BUS);
+        vino.write_reg(reg::I2C_DATA, i2c_addr::CDMC as u32);
+        assert_eq!(vino.read_reg(reg::I2C_CONTROL) & i2c_ctrl::NACK, 0);
+        vino.write_reg(reg::I2C_DATA, crate::dev::cdmc::reg::VERSION as u32);
+        i2c_stop(&vino);
+        i2c_byte_write(&vino, i2c_addr::CDMC | 1);
+        assert_eq!(i2c_byte_read(&vino), crate::dev::cdmc::reg::VERSION_VAL);
+        i2c_stop(&vino);
+    }
+
     #[test]
     fn cdmc_version_register_reads_as_identification_value() {
         let vino = Vino::new();
+        vino.set_source(test_camera());
         let v = i2c_read_reg(&vino, 0x57, crate::dev::cdmc::reg::VERSION);
         assert_eq!(v, crate::dev::cdmc::reg::VERSION_VAL,
-            "CDMC subaddress 0x00 should return the identification byte");
+            "CDMC subaddress 0x0e should return the identification byte");
     }
 
     #[test]
     fn cdmc_register_write_then_read_round_trips() {
         let vino = Vino::new();
+        vino.set_source(test_camera());
         i2c_write_reg(&vino, 0x56, crate::dev::cdmc::reg::GAIN, 0x42);
         let v = i2c_read_reg(&vino, 0x57, crate::dev::cdmc::reg::GAIN);
         assert_eq!(v, 0x42, "CDMC GAIN register write should round-trip");
@@ -1838,6 +1849,7 @@ mod tests {
     #[test]
     fn saa7191_and_cdmc_dont_corrupt_each_other() {
         let vino = Vino::new();
+        vino.set_source(test_camera());
 
         // Write CDMC GAIN = 0x77
         i2c_write_reg(&vino, 0x56, crate::dev::cdmc::reg::GAIN, 0x77);
