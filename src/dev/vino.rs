@@ -1841,9 +1841,11 @@ mod tests {
     fn cdmc_register_write_then_read_round_trips() {
         let vino = Vino::new();
         vino.set_source(test_camera());
-        i2c_write_reg(&vino, 0x56, crate::dev::cdmc::reg::GAIN, 0x42);
-        let v = i2c_read_reg(&vino, 0x57, crate::dev::cdmc::reg::GAIN);
-        assert_eq!(v, 0x42, "CDMC GAIN register write should round-trip");
+        for gain in 0..=u8::MAX {
+            i2c_write_reg(&vino, i2c_addr::CDMC, crate::dev::cdmc::reg::GAIN, gain);
+            let actual = i2c_read_reg(&vino, i2c_addr::CDMC | 1, crate::dev::cdmc::reg::GAIN);
+            assert_eq!(actual, gain);
+        }
     }
 
     #[test]
