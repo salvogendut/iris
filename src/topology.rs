@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::config::{GraphicsBoard, MachineConfig, MachineProfile};
 use crate::dev::isp2200::LOOP_ID_MAX;
-use crate::devices::{ConfiguredDevice, DeviceModel};
+use crate::devices::{BoardConfig, ConfiguredDevice, DeviceModel};
 use crate::slot_path::MachineSlotPath;
 use crate::pci::PciBus;
 
@@ -26,6 +26,14 @@ pub enum DeviceFamily {
     Virtio,
     /// A device on a serial port: a host serial port, a MIDI synth or a host MIDI port.
     Serial,
+    /// The host end of an Ethernet port.
+    Net,
+    /// The picture at a video input.
+    Video,
+    /// The host output of a sound chip.
+    Audio,
+    Empty,
+    Keyboard,
 }
 
 impl DeviceFamily {
@@ -39,6 +47,11 @@ impl DeviceFamily {
             DeviceFamily::Gfx => "a graphics board",
             DeviceFamily::Virtio => "virtio devices",
             DeviceFamily::Serial => "serial devices",
+            DeviceFamily::Net => "network backends",
+            DeviceFamily::Video => "cameras",
+            DeviceFamily::Audio => "audio backends",
+            DeviceFamily::Empty => "nothing",
+            DeviceFamily::Keyboard => "a keyboard",
         }
     }
 }
@@ -66,8 +79,10 @@ impl MachineSlotKind {
     /// Whether a device of `family` fits; a card fits an extra slot only when `named`.
     pub fn takes(&self, family: DeviceFamily, named: bool) -> bool {
         match self {
-            // A serial device goes only where it is named: left to choose, it would take the console.
-            MachineSlotKind::Open(families) => families.contains(&family) && (named || family != DeviceFamily::Serial),
+            MachineSlotKind::Open(_) | MachineSlotKind::Extra { .. } if family == DeviceFamily::Empty => true,
+            // A serial device or a GIO slot's board (a second head) goes only where it is named.
+            MachineSlotKind::Open(families) if family == DeviceFamily::Serial || family == DeviceFamily::Gfx && families.contains(&DeviceFamily::Gio) => named && families.contains(&family),
+            MachineSlotKind::Open(families) => families.contains(&family),
             MachineSlotKind::Extra { .. } => family == DeviceFamily::Virtio || (named && family == DeviceFamily::Pci),
             _ => false,
         }
@@ -92,6 +107,31 @@ pub struct MachineSlot {
     pub path: MachineSlotPath,
     pub kind: MachineSlotKind,
     pub aliases: Vec<String>,
+    pub boards: &'static [GraphicsBoard],
+    /// Boards that go here only when an entry names the slot.
+    pub named: &'static [GraphicsBoard],
+    pub default: Option<GraphicsBoard>,
+    /// Why no second board has a slot, on a machine whose one graphics slot this is; a refused board is told.
+    pub sole: Option<&'static str>,
+}
+
+impl MachineSlot {
+    pub fn takes(&self, device: &DeviceModel, named: bool) -> bool {
+        let takes_board = |b: &BoardConfig| self.boards.contains(&b.model) || named && self.named.contains(&b.model);
+        self.kind.takes(device.spec().family, named) && !matches!(device, DeviceModel::Board(b) if !takes_board(b))
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match [self.boards, self.named].concat() {
+            boards if boards.is_empty() => self.kind.label(),
+            boards => format!("{} ({})", self.kind.label(), board_label(&boards)),
+        }
+    }
+}
+
+/// `newport, impact solid, vpro v6`.
+fn board_label(boards: &[GraphicsBoard]) -> String {
+    boards.iter().map(|b| if b.family() == b.as_str() { b.as_str().into() } else { format!("{} {b}", b.family()) }).collect::<Vec<_>>().join(", ")
 }
 
 fn slot_path(at: &str) -> MachineSlotPath {
@@ -104,7 +144,7 @@ fn insert_slot(slots: &mut Vec<MachineSlot>, path: MachineSlotPath, kind: Machin
     assert!(!slots.iter().any(|s| s.path == path), "{path} declared twice");
     let parent = path.parent().unwrap_or_default();
     let i = slots.iter().rposition(|s| s.path.starts_with(&parent)).map_or(slots.len(), |i| i + 1);
-    slots.insert(i, MachineSlot { path, kind, aliases });
+    slots.insert(i, MachineSlot { path, kind, aliases, boards: &[], named: &[], default: None, sole: None });
 }
 
 fn names(aliases: &[&str]) -> Vec<String> {
@@ -114,6 +154,19 @@ fn names(aliases: &[&str]) -> Vec<String> {
 /// A slot at `at` that takes devices of `families`, with machine aliases.
 pub fn open_slot(slots: &mut Vec<MachineSlot>, at: &str, families: &'static [DeviceFamily], aliases: &[&str]) {
     insert_slot(slots, slot_path(at), MachineSlotKind::Open(families), names(aliases));
+}
+
+pub fn boards(slots: &mut [MachineSlot], at: &str, boards: &'static [GraphicsBoard], default: Option<GraphicsBoard>) {
+    let slot = slots.iter_mut().find(|s| s.path == slot_path(at)).expect("a declared slot");
+    (slot.boards, slot.default) = (boards, default);
+}
+
+pub fn sole_board(slots: &mut [MachineSlot], at: &str, why: &'static str) {
+    slots.iter_mut().find(|s| s.path == slot_path(at)).expect("a declared slot").sole = Some(why);
+}
+
+pub fn named_boards(slots: &mut [MachineSlot], at: &str, named: &'static [GraphicsBoard]) {
+    slots.iter_mut().find(|s| s.path == slot_path(at)).expect("a declared slot").named = named;
 }
 
 pub fn fixed_slot(slots: &mut Vec<MachineSlot>, at: &str, part: &'static str, aliases: &[&str]) {
@@ -182,7 +235,7 @@ pub(crate) fn slot_alias<'a>(slots: &'a [MachineSlot], name: &str) -> Option<&'a
     slots.iter().find(|s| s.aliases.iter().any(|a| a == name)).map(|s| &s.path)
 }
 
-fn machine_name(profile: MachineProfile) -> &'static str {
+pub(crate) fn machine_name(profile: MachineProfile) -> &'static str {
     profile.product_name().unwrap_or(profile.label())
 }
 
@@ -217,6 +270,15 @@ pub fn drive_id(profile: MachineProfile, spec: &str) -> Result<usize, String> {
     Ok(usize::from(crate::config::scsi_slot(n, id)))
 }
 
+/// The IP22 adds the GR2 Elan and Extreme.
+const GIO_BOARDS: &[GraphicsBoard] = &[GraphicsBoard::Newport, GraphicsBoard::Xz, GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact];
+/// What the Indigo2's second graphics slot takes: an IMPACT as well as a Newport.
+const GIO0_BOARDS: &[GraphicsBoard] = &[GraphicsBoard::Newport, GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact];
+const IP22_BOARDS: &[GraphicsBoard] = &[
+    GraphicsBoard::Newport, GraphicsBoard::Xz, GraphicsBoard::Elan, GraphicsBoard::Extreme,
+    GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact,
+];
+
 impl MachineProfile {
     /// The slots of the machine, in the order automatic placement tries them.
     pub fn slots(self) -> Vec<MachineSlot> {
@@ -225,10 +287,18 @@ impl MachineProfile {
         match self {
             P::IndyIp24 | P::Indigo2Ip22 | P::Indigo2Ip28 => {
                 crate::dev::hpc3::Hpc3::slots(&mut s, self.guinness());
-                open_slot(&mut s, "gfx", &[DeviceFamily::Gfx], &[]);
+                open_slot(&mut s, "gfx", &[DeviceFamily::Gfx], &["graphics"]);
+                boards(&mut s, "gfx", if self == P::Indigo2Ip22 { IP22_BOARDS } else { GIO_BOARDS }, Some(GraphicsBoard::Newport));
                 // gio1 first, so a card with no `at` leaves gio0, where a second head answers; only virtio goes in gio1.
                 open_slot(&mut s, "gio1", &[DeviceFamily::Virtio], &[]);
-                open_slot(&mut s, "gio0", &[DeviceFamily::Gio, DeviceFamily::Virtio], &[]);
+                open_slot(&mut s, "gio0", &[DeviceFamily::Gio, DeviceFamily::Virtio, DeviceFamily::Gfx], &[]);
+                boards(&mut s, "gio0", if self == P::IndyIp24 { &[GraphicsBoard::Newport] } else { GIO0_BOARDS }, None);
+                if self == P::IndyIp24 {
+                    sole_board(&mut s, "gfx", "an IMPACT board is an Indigo2 option, and an Indy's GIO slots do not take one");
+                    // The Indy's VINO, with its one video input.
+                    fixed_slot(&mut s, "vino", "vino", &[]);
+                    open_slot(&mut s, "vino/video", &[DeviceFamily::Video], &["video"]);
+                }
             }
             P::O2Ip32 => crate::ip32_machine::slots(&mut s),
             P::OctaneIp30 => crate::ip30_machine::slots(&mut s),
@@ -237,12 +307,89 @@ impl MachineProfile {
             P::TezroIp53 => crate::ip53_machine::slots(&mut s),
             P::Origin3200Ip35 | P::Onyx3000Ip35 => crate::ip35_machine::slots(&mut s, self == P::Onyx3000Ip35),
         }
-        // The serial ports a device can take, by IRIX's /dev/ttydN.
-        for n in crate::dev::serial_dev::ports(self) {
+        if !matches!(self, P::Origin200Ip29 | P::Origin2000Ip27 | P::Onyx2Ip27) {
+            open_slot(&mut s, "keyboard", &[DeviceFamily::Keyboard], &[]);
+        }
+        // The serial ports a device can take, by the number on the case.
+        for (n, _) in crate::dev::serial_dev::ports(self) {
             open_slot(&mut s, &format!("serial{n}"), &[DeviceFamily::Serial], &[]);
         }
         s
     }
+
+    /// The slots for the machine's own board, the `graphics` slot first, built once: a front end asks every frame.
+    fn main_slots(self) -> &'static [MachineSlot] {
+        static SLOTS: std::sync::OnceLock<Vec<(MachineProfile, Vec<MachineSlot>)>> = std::sync::OnceLock::new();
+        let all = SLOTS.get_or_init(|| {
+            let find = |p: MachineProfile| {
+                let mut slots = p.slots();
+                slots.retain(|s| !s.boards.is_empty() || s.aliases.iter().any(|a| a == "graphics"));
+                slots.sort_by_key(|s| !s.aliases.iter().any(|a| a == "graphics"));
+                slots
+            };
+            MachineProfile::EVERY.into_iter().map(|p| (p, find(p))).collect()
+        });
+        all.iter().find(|(p, _)| *p == self).map_or(&[], |(_, s)| s)
+    }
+
+    fn graphics_slot(self) -> Option<&'static MachineSlot> {
+        self.main_slots().iter().find(|s| s.aliases.iter().any(|a| a == "graphics"))
+    }
+
+    /// Whether `at` names a graphics slot that `board` (any, for `none`) is the machine's own board in.
+    pub fn is_graphics_slot(self, at: &str, board: Option<GraphicsBoard>) -> bool {
+        names_main_slot(self.main_slots(), at, board)
+    }
+
+    /// The boards the machine's own board slots take, the `graphics` slot's first.
+    pub fn graphics_boards(self) -> Vec<GraphicsBoard> {
+        self.main_slots().iter().flat_map(|s| s.boards.iter().copied()).collect()
+    }
+
+    pub fn default_board(self) -> Option<GraphicsBoard> {
+        self.graphics_slot().and_then(|s| s.default)
+    }
+}
+
+const NEWPORT_POINTS: &[&str] = &["rex3", "vc2", "cmap", "xmap", "bt445", "dcb"];
+
+/// Each slot with the trace points of what it holds, as pattern terms.
+pub struct SlotPoints(Vec<(MachineSlot, Vec<&'static str>)>);
+
+impl SlotPoints {
+    /// The slot `at` names, by path or by a machine alias first.
+    pub fn find(&self, at: &str) -> Option<MachineSlotPath> {
+        let (first, rest) = at.split_once('/').unwrap_or((at, ""));
+        let alias = self.0.iter().find(|r| r.0.aliases.iter().any(|a| a == first)).map(|r| &r.0.path);
+        let path = match alias {
+            Some(base) if rest.is_empty() => base.clone(),
+            Some(base) => base.extend(&rest.parse().ok()?),
+            None => at.parse().ok()?,
+        };
+        self.0.iter().any(|r| r.0.path == path).then_some(path)
+    }
+
+    /// The points of every slot at or under `at`; a slot with none takes its parent's, so a SCSI target gets its controller's.
+    pub fn under(&self, at: &MachineSlotPath) -> Vec<&'static str> {
+        let mut at = Some(at.clone());
+        while let Some(p) = at {
+            let points: Vec<_> = self.0.iter().filter(|r| r.0.path.starts_with(&p)).flat_map(|r| r.1.iter().copied()).collect();
+            if !points.is_empty() {
+                return points;
+            }
+            at = p.parent().filter(|p| p.depth() > 0);
+        }
+        Vec::new()
+    }
+}
+
+/// Whether `at` is a slot for the machine's own board and `board` is not one that goes there only by name, as a second does.
+/// Any board named at the `graphics` slot takes the place of its default, so it is the machine's own.
+fn names_main_slot(slots: &[MachineSlot], at: &str, board: Option<GraphicsBoard>) -> bool {
+    slots.iter().filter(|s| !s.boards.is_empty() || s.aliases.iter().any(|a| a == "graphics")).any(|s| {
+        let graphics = s.aliases.iter().any(|a| a == "graphics");
+        (s.path.to_string() == at || s.aliases.iter().any(|a| a == at)) && board.is_none_or(|b| graphics || s.boards.contains(&b) || !s.named.contains(&b))
+    })
 }
 
 /// A config placed on its machine's slots: where each device went, the slots grown by what devices brought, and the PCI buses
@@ -260,23 +407,50 @@ impl DevicePlacement {
     /// The config's own devices, each in a slot of its machine: the first error of a device that is not a default.
     pub fn new(cfg: &MachineConfig) -> Result<DevicePlacement, String> {
         let p = DevicePlacement::lenient(cfg, &cfg.devices);
-        match p.devices.iter().zip(&p.at).find_map(|(d, at)| at.as_ref().err().filter(|_| !d.default)) {
+        match p.devices.iter().zip(&p.at).find_map(|(d, at)| at.as_ref().err().filter(|_| !waits(d))) {
             Some(e) => Err(e.clone()),
             None => Ok(p),
         }
     }
 
     /// `devices` on `cfg`'s machine, each in its slot where it has one, whatever else is wrong: what an editor shows mid-edit.
-    /// The graphics board no entry names claims its board's default slot, as a named device would.
+    /// A slot's default board is placed unless an entry names the slot: a board with no `at`, or a board or `none` at it.
     pub fn lenient(cfg: &MachineConfig, devices: &[ConfiguredDevice]) -> DevicePlacement {
         let machine = machine_name(cfg.machine.profile);
-        let slots = cfg.machine.profile.slots();
+        let mut slots = cfg.machine.profile.slots();
+        // A C-brick the config does not have has no slots.
+        if let (true, Some(bricks)) = (cfg.machine.profile.is_ip35_bricks(), cfg.ip35_section().c_bricks) {
+            slots.retain(|s| s.path.xio_port().is_none_or(|(node, _)| node < bricks));
+        }
         let mut devices = devices.to_vec();
-        let named = devices.iter().any(|d| matches!(d.device, DeviceModel::Graphics));
-        if !named && cfg.graphics_board() != GraphicsBoard::None && slots_take(&slots, DeviceFamily::Gfx) {
-            let first = || slots.iter().find(|s| s.kind.takes(DeviceFamily::Gfx, false)).map(|s| s.path.to_string());
-            let at = (cfg.machine.profile == MachineProfile::Onyx3000Ip35).then(|| crate::ip35_machine::default_at(cfg)).flatten().or_else(first);
-            devices.push(ConfiguredDevice { at, ..ConfiguredDevice::new("", DeviceModel::Graphics) });
+        for slot in slots.iter().filter(|s| s.default.is_some()) {
+            let at_slot = |at: &str, board| expand(machine, &slots, at, &mut |_| Ok(None)).is_ok_and(|p| p == slot.path) || names_main_slot(&slots, at, board);
+            let named = devices.iter().any(|d| match &d.device {
+                DeviceModel::Board(b) => d.at.as_deref().is_none_or(|at| at_slot(at, Some(b.model))),
+                DeviceModel::Empty => d.at.as_deref().is_some_and(|at| at_slot(at, None)),
+                _ => false,
+            });
+            if let (false, Some(model)) = (named, slot.default) {
+                devices.push(ConfiguredDevice { default: true, ..ConfiguredDevice::new(&slot.path.to_string(), DeviceModel::Board(BoardConfig::new(model))) });
+            }
+        }
+        // A machine with a keyboard slot has a keyboard in it, unless `headless` leaves it empty or an entry places one or says `none`.
+        let kb = |d: &ConfiguredDevice| match &d.device {
+            DeviceModel::Keyboard => true,
+            DeviceModel::Empty => d.at.as_deref().is_some_and(|at| expand(machine, &slots, at, &mut |_| Ok(None)).is_ok_and(|p| p.to_string() == "keyboard")),
+            _ => false,
+        };
+        if !cfg.headless && slots_take(&slots, DeviceFamily::Keyboard) && !devices.iter().any(kb) {
+            devices.push(ConfiguredDevice { default: true, ..ConfiguredDevice::new("keyboard", DeviceModel::Keyboard) });
+        }
+        // A port no entry takes keeps its default listener.
+        for (n, tcp) in crate::dev::serial_dev::ports(cfg.machine.profile).iter().filter_map(|p| Some((p.0, p.1?))) {
+            let line = crate::dev::serial_dev::SerialDeviceConfig { kind: crate::dev::serial_dev::SerialKind::Line, backend: vec![format!("tcp:{tcp}")], ..Default::default() };
+            devices.push(ConfiguredDevice { default: true, ..ConfiguredDevice::new(&format!("serial{n}"), DeviceModel::Serial(line)) });
+        }
+        // So does an Ethernet port its host end.
+        for s in slots.iter().filter(|s| matches!(s.kind, MachineSlotKind::Open([DeviceFamily::Net]))) {
+            devices.push(ConfiguredDevice { default: true, ..ConfiguredDevice::new(&s.path.to_string(), DeviceModel::Net(Default::default())) });
         }
         let (slots, at) = layout(machine, slots, &devices);
         DevicePlacement { slots, machine, devices, at, pci: HashMap::new() }
@@ -291,14 +465,53 @@ impl DevicePlacement {
         self.at[i].as_ref().ok()
     }
 
+    /// Why device `i` has no slot, if it has none.
+    pub fn error(&self, i: usize) -> Option<&str> {
+        self.at[i].as_ref().err().map(String::as_str)
+    }
+
+    /// How a config file writes device `i`'s slot: with its machine alias where it has one, else the full path.
+    pub fn at_text(&self, i: usize) -> Option<String> {
+        let at = self.at(i)?;
+        let alias = |p: &MachineSlotPath| self.slot(p)?.aliases.first().cloned();
+        let step = at.to_string();
+        let step = step.rsplit('/').next().unwrap_or_default();
+        Some(alias(at).or_else(|| Some(format!("{}/{step}", alias(&at.parent()?)?))).unwrap_or_else(|| at.to_string()))
+    }
+
+    /// The device at port `at`, a machine alias or a path, and its index: an entry, else the port's default.
+    pub fn port(&self, at: &str) -> Option<(usize, &ConfiguredDevice)> {
+        let at = slot_alias(&self.slots, at).cloned().or_else(|| at.parse().ok())?;
+        (0..self.devices.len()).find(|&i| self.at(i) == Some(&at)).map(|i| (i, &self.devices[i]))
+    }
+
     /// The devices that have a slot, with it, in config order.
     pub fn placed(&self) -> impl Iterator<Item = (&ConfiguredDevice, &MachineSlotPath)> {
         self.devices.iter().zip(&self.at).filter_map(|(d, at)| Some((d, at.as_ref().ok()?)))
     }
 
-    /// Where the graphics board goes, on a machine with a slot for one.
+    pub fn boards(&self, gio: bool) -> impl Iterator<Item = (&BoardConfig, &MachineSlotPath)> {
+        self.placed().filter_map(move |(d, at)| match &d.device {
+            DeviceModel::Board(b) if self.slot(at)?.kind.takes(DeviceFamily::Gio, true) == gio => Some((b, at)),
+            _ => None,
+        })
+    }
+
+    pub fn board(&self) -> Option<&BoardConfig> {
+        self.boards(false).next().map(|b| b.0)
+    }
+
     pub fn graphics(&self) -> Option<&MachineSlotPath> {
-        self.placed().find(|(d, _)| matches!(d.device, DeviceModel::Graphics)).map(|p| p.1)
+        self.boards(false).next().map(|b| b.1)
+    }
+
+    pub fn heads(&self) -> impl Iterator<Item = &BoardConfig> {
+        self.boards(true).map(|b| b.0)
+    }
+
+    /// Where the keyboard is plugged in, if one is.
+    pub fn keyboard(&self) -> Option<&MachineSlotPath> {
+        self.placed().find(|(d, _)| matches!(d.device, DeviceModel::Keyboard)).map(|p| p.1)
     }
 
     /// The slot with this path.
@@ -344,54 +557,46 @@ impl DevicePlacement {
         }
     }
 
-    /// `--list-slots`: every slot, what is in it and what it takes. Runs of
-    /// free targets on one bus share a line.
-    pub fn list_slots(&self) -> String {
-        let has = |at: &MachineSlotPath| (0..self.devices.len()).find(|&i| self.at(i) == Some(at)).map(|i| {
-            let d = &self.devices[i];
-            let name = d.name.as_ref().map(|n| format!("{n}: ")).unwrap_or_default();
-            let note = if d.default { " (default)" } else { "" };
-            format!("{name}{}{note}", d.device.summary())
-        });
-        let alias = |s: &MachineSlot| -> String {
-            if !s.aliases.is_empty() {
-                return s.aliases.join(", ");
-            }
-            let parent = s.path.parent().and_then(|p| self.slot(&p).and_then(|p| p.aliases.first().cloned()));
-            parent.map(|p| format!("{p}/{}", s.path.to_string().rsplit('/').next().unwrap_or(""))).unwrap_or_else(|| "-".into())
-        };
-        let mut lines = vec![["SLOT".to_string(), "ALIAS".into(), "HAS".into(), "TAKES".into()]];
-        let mut free: Option<(usize, u8)> = None; // the line of a run of free targets and its first id
-        for s in &self.slots {
-            let line = match &s.kind {
-                MachineSlotKind::Fixed(part) | MachineSlotKind::ScsiBus { part, .. } => [s.path.to_string(), alias(s), format!("{part} (onboard)"), "-".into()],
-                MachineSlotKind::PciBus(name) => [s.path.to_string(), alias(s), name.to_string(), "-".into()],
-                MachineSlotKind::Open(_) | MachineSlotKind::Extra { .. } => match has(&s.path) {
-                    Some(h) => [s.path.to_string(), alias(s), h, "-".into()],
-                    // A slot with its own name, or at the root, has a line to itself.
-                    None if !s.aliases.is_empty() || s.path.depth() < 2 => [s.path.to_string(), alias(s), "-".into(), s.kind.label()],
-                    None => {
-                        let id = s.path.last_number().unwrap_or(0);
-                        let (at, al) = (s.path.to_string(), alias(s));
-                        let target = s.path.target_id().or(s.path.loop_number()).is_some();
-                        if let Some((n, first)) = free.filter(|&(n, _)| target && lines[n][0].rsplit_once('/').map(|p| p.0) == at.rsplit_once('/').map(|p| p.0)) {
-                            lines[n][0] = format!("{}-{id}", at_first(&at, first));
-                            lines[n][1] = if al == "-" { al } else { format!("{}-{id}", at_first(&al, first)) };
-                            free = Some((n, first));
-                            continue;
-                        }
-                        free = target.then_some((lines.len(), id));
-                        lines.push([at, al, "-".into(), s.kind.label()]);
-                        continue;
-                    }
-                },
+    /// The trace points of what each slot holds: its built-in part and the device placed there.
+    pub fn trace_points(&self) -> SlotPoints {
+        let mut rows: Vec<(MachineSlot, Vec<&'static str>)> = self.slots.iter().map(|s| {
+            let own: &[&str] = match (&s.kind, s.aliases.first().map(String::as_str)) {
+                (MachineSlotKind::Fixed("hpc3"), _) => &["hpc3", "pdma", "seeq", "hal2", "nveeprom"],
+                (MachineSlotKind::Fixed("ioc3"), _) => &["ioc"],
+                (MachineSlotKind::Fixed("rad1"), _) => &["rad1"],
+                (MachineSlotKind::ScsiBus { part: "wd33c93a", .. }, Some("scsi0")) => &["scsi", "pdma.scsi0"],
+                (MachineSlotKind::ScsiBus { part: "wd33c93a", .. }, Some("scsi1")) => &["scsi1", "pdma.scsi1"],
+                (MachineSlotKind::ScsiBus { part: "isp1040", .. }, _) => &["scsi"],
+                _ => &[],
             };
-            free = None;
-            lines.push(line);
+            (s.clone(), own.to_vec())
+        }).collect();
+        for (d, at) in self.placed() {
+            let own: &[&str] = match &d.device {
+                DeviceModel::Nvme(_) => &["nvme"],
+                DeviceModel::Ice1724 => &["ice1724"],
+                DeviceModel::Qla2200 => &["scsi"],
+                DeviceModel::Ultra64 => &["ultra"],
+                DeviceModel::Board(b) => match b.model {
+                    GraphicsBoard::Newport => NEWPORT_POINTS,
+                    GraphicsBoard::Xz | GraphicsBoard::Elan | GraphicsBoard::Extreme => &["gr2"],
+                    GraphicsBoard::V6 | GraphicsBoard::V8 | GraphicsBoard::V10 | GraphicsBoard::V12 => &["odyssey"],
+                    GraphicsBoard::Ir2 | GraphicsBoard::Ir2e | GraphicsBoard::Ir3 => &["kona"],
+                    _ => &[],
+                },
+                _ => &[],
+            };
+            if let Some(row) = rows.iter_mut().find(|r| &r.0.path == at) {
+                row.1.extend(own);
+            }
         }
-        let w: Vec<usize> = (0..3).map(|c| lines.iter().map(|l| l[c].len()).max().unwrap_or(0)).collect();
-        lines.iter().map(|l| format!("{:w0$}  {:w1$}  {:w2$}  {}\n", l[0], l[1], l[2], l[3], w0 = w[0], w1 = w[1], w2 = w[2])).collect()
+        SlotPoints(rows)
     }
+}
+
+/// A default disk waits for the file's devices and is dropped without a slot; a default board does neither.
+fn waits(d: &ConfiguredDevice) -> bool {
+    d.default && !matches!(d.device, DeviceModel::Board(_))
 }
 
 /// How a device claims a slot: by a full path, by naming a bus, or anywhere.
@@ -420,10 +625,15 @@ fn layout(machine: &str, mut slots: Vec<MachineSlot>, devices: &[ConfiguredDevic
         out[i] = bad.map(Err);
     }
     let mut taken: HashMap<MachineSlotPath, usize> = HashMap::new();
+    // The reason is only true of a board the sole slot would take: a board of another family is refused for that.
+    let why = |slots: &[MachineSlot], d: &ConfiguredDevice| {
+        let sole = slots.iter().find(|s| s.sole.is_some() && s.takes(&d.device, true));
+        sole.and_then(|s| s.sole).map_or(String::new(), |w| format!(": {w}"))
+    };
     for defaults in [false, true] {
         'claim: loop {
             for class in [SlotRequest::Full, SlotRequest::Bus, SlotRequest::Any] {
-                for i in (0..devices.len()).filter(|&i| devices[i].default == defaults) {
+                for i in (0..devices.len()).filter(|&i| waits(&devices[i]) == defaults) {
                     let d = &devices[i];
                     if out[i].is_some() {
                         continue;
@@ -450,10 +660,18 @@ fn layout(machine: &str, mut slots: Vec<MachineSlot>, devices: &[ConfiguredDevic
                     let ty = d.device.spec();
                     let got = match (own, base) {
                         (SlotRequest::Full, Some(Ok(loc))) => match slot {
-                            Some(s) if !s.kind.takes(ty.family, true) => Err(format!("{loc} does not take a {}", ty.name)),
+                            Some(s) if !s.takes(&d.device, true) => {
+                                Err(match &d.device {
+                                    DeviceModel::Board(_) => format!("{loc} does not take the {}{}", d.device.summary(), why(&slots, d)),
+                                    _ => format!("{loc} does not take a {}", ty.name),
+                                })
+                            }
                             _ => match taken.get(&loc) {
-                                Some(&j) if matches!(d.device, DeviceModel::Graphics) => {
-                                    Err(format!("{loc} is the graphics board's port, taken by the {} there", devices[j].device.spec().name))
+                                // A board named at a `none` takes the slot, whichever came first.
+                                Some(&j) if matches!(d.device, DeviceModel::Board(_)) && matches!(devices[j].device, DeviceModel::Empty) => Ok(loc),
+                                Some(&j) if matches!(d.device, DeviceModel::Empty) && matches!(devices[j].device, DeviceModel::Board(_)) => Ok(loc),
+                                Some(&j) if matches!(d.device, DeviceModel::Board(_)) => {
+                                    Err(format!("{loc} is the graphics board's port, taken by the {} there{}", devices[j].device.spec().name, why(&slots, d)))
                                 }
                                 Some(&j) => Err(format!("{loc} is taken by the {} there", devices[j].device.spec().name)),
                                 None => Ok(loc),
@@ -462,7 +680,7 @@ fn layout(machine: &str, mut slots: Vec<MachineSlot>, devices: &[ConfiguredDevic
                         (_, under) => {
                             let under = under.map(|b| b.expect("checked above"));
                             let free = slots.iter().find(|s| {
-                                s.kind.takes(ty.family, false) && !taken.contains_key(&s.path) && under.as_ref().is_none_or(|b| s.path.starts_with(b))
+                                s.takes(&d.device, false) && !taken.contains_key(&s.path) && under.as_ref().is_none_or(|b| s.path.starts_with(b))
                             });
                             match free {
                                 Some(s) => Ok(s.path.clone()),
@@ -476,7 +694,10 @@ fn layout(machine: &str, mut slots: Vec<MachineSlot>, devices: &[ConfiguredDevic
                             if let Some(bring) = ty.slots {
                                 bring(&d.device, &loc, &mut slots);
                             }
-                            taken.insert(loc.clone(), i);
+                            // `none` at the graphics slot only keeps the default board out and leaves the slot free; elsewhere it holds the slot.
+                            if !(matches!(d.device, DeviceModel::Empty) && (taken.contains_key(&loc) || names_main_slot(&slots, &loc.to_string(), None))) {
+                                taken.insert(loc.clone(), i);
+                            }
                             out[i] = Some(Ok(loc));
                             continue 'claim;
                         }
@@ -498,14 +719,14 @@ fn layout(machine: &str, mut slots: Vec<MachineSlot>, devices: &[ConfiguredDevic
         let e = match d.at.as_ref().map(|at| expand(machine, &slots, at, &mut |f| name_at(f))) {
             _ if waits => "its slot names itself through local names".to_string(),
             Some(Err(e)) => e,
-            Some(Ok(base)) if !slots.iter().any(|s| s.path == base) => format!("the {machine} has no slot {at}"),
+            Some(Ok(base)) if !slots.iter().any(|s| s.path == base) => format!("the {machine} has no slot {at}{}", why(&slots, d)),
             None if d.device.spec().family == DeviceFamily::Serial => {
                 let ports: Vec<String> = slots.iter().filter(|s| s.path.serial_port().is_some()).map(|s| format!("\"{}\"", s.path)).collect();
                 format!("needs an at: the {machine}'s serial ports are {}", ports.join(", "))
             }
             base => {
                 let on = base.map_or(format!("the {machine}"), |b| b.expect("checked above").to_string());
-                format!("no free slot for {} on {on}", d.device.spec().family.label())
+                format!("no free slot for {} on {on}{}", d.device.spec().family.label(), why(&slots, d))
             }
         };
         out[i] = Some(Err(device_error(d, &e)));
@@ -514,7 +735,7 @@ fn layout(machine: &str, mut slots: Vec<MachineSlot>, devices: &[ConfiguredDevic
 }
 
 fn device_error(d: &ConfiguredDevice, e: &str) -> String {
-    if matches!(d.device, DeviceModel::Graphics) {
+    if matches!(d.device, DeviceModel::Board(_)) {
         return format!("the graphics board{}: {e}", d.at.as_ref().map(|at| format!(" at \"{at}\"")).unwrap_or_default());
     }
     match &d.at {
@@ -538,13 +759,6 @@ fn check_name(name: &str, machine: &str, slots: &[MachineSlot]) -> Result<(), St
     Ok(())
 }
 
-/// `a/b/tN` with its last step's number set to `first`.
-fn at_first(at: &str, first: u8) -> String {
-    let (head, last) = at.rsplit_once('/').unwrap_or(("", at));
-    let tag: String = last.chars().take_while(|c| !c.is_ascii_digit()).collect();
-    if head.is_empty() { format!("{tag}{first}") } else { format!("{head}/{tag}{first}") }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,17 +767,39 @@ mod tests {
     use crate::pci::PciBus;
     use std::sync::Arc;
 
-    /// A machine under test, with no graphics board so its slots stay free.
     struct Map(MachineConfig);
 
     fn fill(p: MachineProfile) -> Map {
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = p;
-        cfg.graphics.board = Some(GraphicsBoard::None);
         Map(cfg)
     }
 
+    #[test]
+    fn headless_leaves_the_keyboard_slot_empty_unless_an_entry_fills_it() {
+        for p in MachineProfile::EVERY {
+            let mut cfg = MachineConfig::default();
+            cfg.machine.profile = p;
+            let at = |cfg: &MachineConfig, devices: &[ConfiguredDevice]| DevicePlacement::lenient(cfg, devices).keyboard().map(|at| at.to_string());
+            // The Origin 200, Origin 2000 and Onyx2 have no keyboard to plug in.
+            let has = !matches!(p, MachineProfile::Origin200Ip29 | MachineProfile::Origin2000Ip27 | MachineProfile::Onyx2Ip27);
+            assert_eq!(at(&cfg, &[]).is_some(), has, "{p:?}");
+            let unplugged = [ConfiguredDevice::new("keyboard", DeviceModel::Empty)];
+            assert_eq!(at(&cfg, &unplugged), None, "{p:?}: none at keyboard");
+            cfg.headless = true;
+            assert_eq!(at(&cfg, &[]), None, "{p:?}");
+            let plugged = [ConfiguredDevice::new("keyboard", DeviceModel::Keyboard)];
+            assert_eq!(at(&cfg, &plugged).is_some(), has, "{p:?}");
+        }
+    }
+
     impl Map {
+        /// `devs` after `none` at the graphics slot, if open, and how many came first.
+        fn without_board(&self, devs: &[ConfiguredDevice]) -> (Vec<ConfiguredDevice>, usize) {
+            let open = self.slots().iter().any(|s| s.aliases.iter().any(|a| a == "graphics") && matches!(s.kind, MachineSlotKind::Open(_)));
+            let none: Vec<_> = open.then(|| ConfiguredDevice::new("graphics", DeviceModel::Empty)).into_iter().collect();
+            (none.iter().chain(devs).cloned().collect(), none.len())
+        }
         fn slots(&self) -> Vec<MachineSlot> { self.0.machine.profile.slots() }
         fn alias(&self, name: &str) -> Option<MachineSlotPath> { slot_alias(&self.slots(), name).cloned() }
         fn row(&self, at: &MachineSlotPath) -> Option<MachineSlot> { self.slots().into_iter().find(|s| &s.path == at) }
@@ -574,20 +810,22 @@ mod tests {
 
     fn place(devs: &[ConfiguredDevice], map: &Map) -> Result<Vec<Option<MachineSlotPath>>, String> {
         let mut cfg = map.0.clone();
-        cfg.devices = devs.to_vec();
+        let (devices, skip) = map.without_board(devs);
+        cfg.devices = devices;
         let p = DevicePlacement::new(&cfg)?;
-        Ok((0..devs.len()).map(|i| p.at(i).cloned()).collect())
+        Ok((0..devs.len()).map(|i| p.at(i + skip).cloned()).collect())
     }
 
     fn locate(devs: &[ConfiguredDevice], map: &Map) -> Vec<Option<MachineSlotPath>> {
-        let p = DevicePlacement::lenient(&map.0, devs);
-        (0..devs.len()).map(|i| p.at(i).cloned()).collect()
+        let (devices, skip) = map.without_board(devs);
+        let p = DevicePlacement::lenient(&map.0, &devices);
+        (0..devs.len()).map(|i| p.at(i + skip).cloned()).collect()
     }
 
     fn list_slots(devs: &[ConfiguredDevice], map: &Map) -> Result<String, String> {
         let mut cfg = map.0.clone();
-        cfg.devices = devs.to_vec();
-        DevicePlacement::new(&cfg).map(|p| p.list_slots())
+        cfg.devices = map.without_board(devs).0;
+        crate::tree::render(&cfg, crate::tree::Look::PLAIN, false)
     }
 
     fn hdd(at: &str, path: &str) -> ConfiguredDevice {
@@ -601,8 +839,9 @@ mod tests {
         for p in MachineProfile::EVERY {
             let map = fill(p);
             let mut seen = std::collections::HashSet::new();
-            for a in map.slots().iter().flat_map(|r| r.aliases.clone()) {
-                assert!(!MachineSlotPath::is_step(&a), "{p:?}: alias {a} looks like a hop");
+            // A port may take the name of its own last step (`hpc3/ethernet` is `ethernet`).
+            for (s, a) in map.slots().iter().flat_map(|s| s.aliases.iter().map(move |a| (s, a))) {
+                assert!(!MachineSlotPath::is_step(a) || s.path.to_string().ends_with(&format!("/{a}")), "{p:?}: alias {a} looks like a hop");
                 assert!(seen.insert(a.clone()), "{p:?}: alias {a} twice");
             }
         }
@@ -717,6 +956,25 @@ mod tests {
         assert!(place(&[s], &map).unwrap_err().contains("shadows"), "a local name may not shadow a machine alias");
     }
 
+    /// A slot's trace points are pattern modules, so each one must name a LogModule.
+    #[test]
+    fn every_slot_point_names_a_log_module() {
+        use crate::devlog::LogModule;
+        for profile in MachineProfile::ALL {
+            for board in GraphicsBoard::ALL {
+                let mut cfg = MachineConfig::default();
+                cfg.machine.profile = profile;
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
+                for (_, points) in DevicePlacement::lenient(&cfg, &cfg.devices).trace_points().0 {
+                    for p in points {
+                        let module = p.split('.').next().unwrap();
+                        assert!(LogModule::ALL.iter().any(|m| m.name() == module), "{p} names no LogModule");
+                    }
+                }
+            }
+        }
+    }
+
     fn auto(at: Option<&str>) -> ConfiguredDevice {
         ConfiguredDevice { at: at.map(Into::into), ..hdd("", "") }
     }
@@ -818,9 +1076,9 @@ mod tests {
         let e = place(&[dev("nvme", None, Some("xio13/pci0/1"))], &fill(octane)).unwrap_err();
         assert!(e.contains("has no slot xio13/pci0/1"), "no module, no slot: {e}");
         let text = list_slots(&devs, &fill(octane)).unwrap();
-        let at = |s: &str| text.lines().position(|l| l.starts_with(s)).unwrap_or_else(|| panic!("{s} in\n{text}"));
-        assert!(at("xio13 ") < at("xio13/pci0 ") && at("xio13/pci0/1 ") < at("xio13/pci0/2 "), "{text}");
-        assert!(text.lines().any(|l| l.starts_with("xio13/pci0/2/pci0/0") && l.contains("nvme n.img")), "{text}");
+        let at = |s: &str| text.lines().position(|l| l.contains(s)).unwrap_or_else(|| panic!("{s} in\n{text}"));
+        assert!(at("xio13 (") < at("-- 2 (br)") && at("-- 2 (br)") < at("`-- 0 "), "{text}");
+        assert!(text.lines().any(|l| l.contains("`-- 0 ") && l.contains("nvme n.img")), "{text}");
     }
 
     #[test]
@@ -839,29 +1097,6 @@ mod tests {
         assert!(r.pci(&loc("xio15/pci0")).is_some());
     }
 
-    #[test]
-    fn list_slots_shows_aliases_contents_and_free_runs() {
-        let mut cd = hdd("scsi0/t4", "");
-        cd.device = DeviceModel::Scsi(crate::config::ScsiDeviceConfig { cdrom: true, kind_field: crate::config::ScsiKind::Cdrom, ..Default::default() });
-        cd.default = true;
-        let text = list_slots(&[hdd("scsi0/t1", "irix.img"), cd], &fill(MachineProfile::IndyIp24)).unwrap();
-        let rows: Vec<Vec<&str>> = text.lines().map(|l| l.split("  ").map(str::trim).filter(|s| !s.is_empty()).collect()).collect();
-        assert_eq!(rows, [
-            vec!["SLOT", "ALIAS", "HAS", "TAKES"],
-            vec!["hpc3", "-", "hpc3 (onboard)", "-"],
-            vec!["hpc3/c0", "scsi0", "wd33c93a (onboard)", "-"],
-            vec!["hpc3/c0/t1", "scsi0/t1", "hdd irix.img", "-"],
-            vec!["hpc3/c0/t2-3", "scsi0/t2-3", "-", "scsi devices"],
-            vec!["hpc3/c0/t4", "scsi0/t4", "cdrom (default)", "-"],
-            vec!["hpc3/c0/t5-7", "scsi0/t5-7", "-", "scsi devices"],
-            vec!["gfx", "-", "-", "a graphics board"],
-            vec!["gio1", "-", "-", "virtio devices"],
-            vec!["gio0", "-", "-", "gio cards, virtio devices"],
-            vec!["serial1", "-", "-", "serial devices"],
-            vec!["serial2", "-", "-", "serial devices"],
-        ]);
-    }
-
     fn card(ty: &str, at: Option<&str>) -> ConfiguredDevice {
         let mut t = toml::Table::new();
         t.insert("type".into(), ty.into());
@@ -869,15 +1104,46 @@ mod tests {
         ConfiguredDevice::from_table(t).unwrap()
     }
 
+    /// A second board on a machine with one graphics slot is refused with the manual's reason, if the slot would take it.
+    #[test]
+    fn a_second_board_on_a_one_slot_machine_is_told_why() {
+        let board = |ty: &str, model: &str, at: &str| format!("[[devices]]\ntype = \"{ty}\"\nmodel = \"{model}\"\n{at}");
+        let refused = |profile: &str, boards: String| {
+            let mut cfg = MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"{profile}\"\n{boards}")).unwrap();
+            cfg.resolve_slots().and_then(|_| cfg.validate()).unwrap_err()
+        };
+        let two = board("vpro", "v12", "") + &board("vpro", "v12", "at = \"xio14\"\n");
+        assert!(refused("fuel_ip34", two).contains("007-4480-001 p. 26"));
+        let two = board("kona", "ir2", "") + &board("kona", "ir2", "at = \"xio11\"\n");
+        assert!(refused("onyx2_ip27", two).contains("007-3454-005 p. 8"));
+        // A board the slot would not take anyway is refused for that, not for having one slot.
+        let wrong = board("vpro", "v12", "") + &board("impact", "solid", "at = \"xio14\"\n");
+        assert!(!refused("fuel_ip34", wrong).contains("one graphics slot"));
+        let wrong = board("kona", "ir2", "") + &board("vpro", "v12", "");
+        assert!(!refused("onyx2_ip27", wrong).contains("007-3454-005"));
+    }
+
+    #[test]
+    fn a_none_at_gio0_leaves_the_slot_free() {
+        let at = place(&[card("none", Some("gio0")), card("ultra64", None)], &fill(MachineProfile::IndyIp24)).unwrap();
+        assert_eq!(at[1].as_ref().map(|p| p.to_string()).as_deref(), Some("gio0"));
+    }
+
+    #[test]
+    fn a_none_at_an_octane_xio_slot_holds_it() {
+        let at = place(&[card("none", Some("xio10")), card("pci_shoehorn", None)], &fill(MachineProfile::OctaneIp30)).unwrap();
+        assert_eq!(at[1].as_ref().map(|p| p.to_string()).as_deref(), Some("xio12"));
+    }
+
     #[test]
     fn gio_cards_clash_like_any_other_slot() {
         let map = fill(MachineProfile::IndyIp24);
         let e = place(&[card("ultra64", Some("gio0")), card("test_device", Some("gio0"))], &map).unwrap_err();
         assert_eq!(e, "[[devices]] test_device at \"gio0\": gio0 is taken by the ultra64 there");
-        let e = place(&[card("newport", None), card("ultra64", None)], &map).unwrap_err();
+        let e = place(&[card("newport", Some("gio0")), card("ultra64", None)], &map).unwrap_err();
         assert!(e.starts_with("[[devices]] ultra64: no free slot for gio cards"), "{e}");
         let e = place(&[card("newport", Some("gio1"))], &map).unwrap_err();
-        assert!(e.contains("gio1 does not take a newport"), "{e}");
+        assert!(e.contains("gio1 does not take the newport"), "{e}");
         let e = place(&[card("virtio_serial", Some("gio1")), card("virtio_9p", Some("gio1"))], &map).unwrap_err();
         assert!(e.contains("gio1 is taken by the virtio_serial"), "{e}");
         let e = place(&[card("ultra64", None)], &fill(MachineProfile::OctaneIp30)).unwrap_err();
@@ -908,7 +1174,7 @@ mod tests {
     #[test]
     fn a_virtio_card_with_no_slot_leaves_slot_0_to_the_cards_that_need_it() {
         let map = fill(MachineProfile::Indigo2Ip22);
-        assert_eq!(place(&[card("virtio_serial", None), card("newport", None)], &map).unwrap(), [Some(loc("gio1")), Some(loc("gio0"))]);
+        assert_eq!(place(&[card("virtio_serial", None), card("newport", Some("gio0"))], &map).unwrap(), [Some(loc("gio1")), Some(loc("gio0"))]);
         let two = place(&[card("virtio_9p", None), card("virtio_serial", None)], &map).unwrap();
         assert_eq!(two.iter().map(|at| at.as_ref().and_then(|a| a.gio_slot())).collect::<Vec<_>>(), [Some(1), Some(0)]);
     }
@@ -940,15 +1206,15 @@ mod tests {
         }
         assert_eq!(map.row(&loc("xio15/pci0/1")).map(|r| r.kind), Some(MachineSlotKind::Fixed("qla2200")));
         // A disk goes on any loop ID, 0 to 125, and nowhere else; an unplaced one takes the first.
-        assert_eq!(placed(&[auto(Some("xio15/pci0/1/l125")), auto(None)], MachineProfile::Origin3200Ip35), ["xio15/pci0/1/l125", "xio15/pci0/1/l0"]);
-        assert!(place(&[hdd("xio15/pci0/1/l126", "a")], &map).unwrap_err().contains("no slot xio15/pci0/1/l126"));
-        let cd = ConfiguredDevice::new("xio15/pci0/1/l3", DeviceModel::Scsi(crate::config::ScsiDeviceConfig { cdrom: true, kind_field: crate::config::ScsiKind::Cdrom, ..Default::default() }));
+        assert_eq!(placed(&[auto(Some("xio15/pci0/1/loop125")), auto(None)], MachineProfile::Origin3200Ip35), ["xio15/pci0/1/loop125", "xio15/pci0/1/loop0"]);
+        assert!(place(&[hdd("xio15/pci0/1/loop126", "a")], &map).unwrap_err().contains("no slot xio15/pci0/1/loop126"));
+        let cd = ConfiguredDevice::new("xio15/pci0/1/loop3", DeviceModel::Scsi(crate::config::ScsiDeviceConfig { cdrom: true, kind_field: crate::config::ScsiKind::Cdrom, ..Default::default() }));
         assert!(place(&[cd], &map).unwrap_err().contains("does not take a cdrom"));
-        let text = list_slots(&[hdd("xio15/pci0/1/l3", "d.img")], &map).unwrap();
-        for want in ["xio15/pci0/1/l0-2 ", "xio15/pci0/1/l3 ", "xio15/pci0/1/l4-125 "] {
-            assert!(text.lines().any(|l| l.starts_with(want)), "{want} in\n{text}");
+        let text = list_slots(&[hdd("xio15/pci0/1/loop3", "d.img")], &map).unwrap();
+        for want in ["-- loop0-2 ", "-- loop3 ", "-- loop4-125 "] {
+            assert!(text.lines().any(|l| l.contains(want)), "{want} in\n{text}");
         }
-        assert!(text.lines().any(|l| l.starts_with("xio15/pci0/2 ") && l.contains("bus1-slot2") && l.ends_with("pci cards")), "{text}");
+        assert!(text.lines().any(|l| l.contains("-- 2 (bus1-slot2)") && l.ends_with("takes: pci cards")), "{text}");
     }
 
     /// The card brings its loop with it, wherever it is placed, and a disk names the card.
@@ -957,18 +1223,18 @@ mod tests {
         let devs = [
             dev("pci_cage", Some("cage"), Some("shoebox")),
             dev("qla2200", Some("fc"), Some("cage/pci0")),
-            hdd("fc/l9", "d.img"),
+            hdd("fc/loop9", "d.img"),
             auto(None),
         ];
         let got = placed(&devs, MachineProfile::OctaneIp30);
-        assert_eq!(got, ["xio13", "xio13/pci0/1", "xio13/pci0/1/l9", "xio15/pci0/0/t1"], "an unplaced disk keeps to the SCSI bus");
+        assert_eq!(got, ["xio13", "xio13/pci0/1", "xio13/pci0/1/loop9", "xio15/pci0/0/t1"], "an unplaced disk keeps to the SCSI bus");
         let mut cfg = fill(MachineProfile::OctaneIp30).0;
         cfg.devices = devs.to_vec();
         let ids = DevicePlacement::new(&cfg).unwrap().loop_disks(Some(&loc("xio13/pci0/1")));
         assert_eq!(ids.iter().map(|d| d.0).collect::<Vec<_>>(), [9]);
         // Without the card there is no loop, and a second disk cannot take loop ID 9.
-        assert!(place(&[hdd("fc/l9", "d.img")], &fill(MachineProfile::OctaneIp30)).is_err());
-        let both = [devs[0].clone(), devs[1].clone(), hdd("fc/l9", "a"), hdd("xio13/pci0/1/l9", "b")];
+        assert!(place(&[hdd("fc/loop9", "d.img")], &fill(MachineProfile::OctaneIp30)).is_err());
+        let both = [devs[0].clone(), devs[1].clone(), hdd("fc/loop9", "a"), hdd("xio13/pci0/1/loop9", "b")];
         assert!(place(&both, &fill(MachineProfile::OctaneIp30)).unwrap_err().contains("is taken by the hdd"));
     }
 
@@ -978,7 +1244,7 @@ mod tests {
         for good in ["boot", "disk-2", "my_cd", "scsi", "cage"] {
             check_name(good, "Octane", &slots).unwrap_or_else(|e| panic!("{good}: {e}"));
         }
-        for hop in ["pci2", "xio15", "t1", "c0", "usb0", "node1", "hpc3", "gfx", "l3", "7", "exp0"] {
+        for hop in ["pci2", "xio15", "t1", "c0", "usb0", "node1", "hpc3", "gfx", "loop3", "7", "exp0"] {
             assert!(check_name(hop, "Octane", &slots).unwrap_err().contains("looks like a slot path step"), "{hop}");
         }
         for bad in ["Boot", "a b", "", "d.1"] {
@@ -1039,14 +1305,14 @@ mod tests {
     fn an_option_board_cannot_take_the_graphics_port() {
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = MachineProfile::OctaneIp30;
-        cfg.devices = vec![dev("pci_shoehorn", None, Some("xio11"))];
+        cfg.devices = vec![dev("pci_shoehorn", None, Some("xio12"))];
         let e = DevicePlacement::new(&cfg).err().expect("refused");
-        assert!(e.contains("xio11 is the graphics board's port, taken by the pci_shoehorn"), "{e}");
+        assert!(e.contains("xio12 is the graphics board's port, taken by the pci_shoehorn"), "{e}");
         cfg.devices = (0..4).map(|_| dev("pci_shoehorn", None, None)).collect();
         let e = DevicePlacement::new(&cfg).err().expect("refused");
         assert!(e.contains("no free slot for xio boards"), "{e}");
         cfg.devices.pop();
         let p = DevicePlacement::new(&cfg).ok().expect("placed");
-        assert_eq!(p.graphics().map(|g| g.to_string()).as_deref(), Some("xio11"));
+        assert_eq!(p.graphics().map(|g| g.to_string()).as_deref(), Some("xio12"));
     }
 }

@@ -11,8 +11,12 @@ still builds only the standalone `iris` CLI — the GUI's dependencies
 build when you ask for `-p iris-gui`.
 
 Pre-built installers (Windows, macOS, Linux AppImage/deb/rpm) come out of the
-Release workflow. The Mac App Store build is the native Mac app (see
-[The macOS app](#the-macos-app)), sandboxed; the egui app is not built for it.
+Release workflow. None of them carries the egui app any more: macOS ships the
+native Mac app (see [The macOS app](#the-macos-app)), Linux the native GTK
+app (see [The Linux app](#the-linux-app)) and Windows the native Windows app
+(see [The Windows app](#the-windows-app)). The egui app still builds from a
+checkout. The Mac App Store build is the Mac
+app, sandboxed.
 
 On Linux the file choosers (every 📁 and "Browse…" button) come from the
 desktop: IRIS asks the XDG desktop portal (`xdg-desktop-portal` plus a backend
@@ -20,8 +24,10 @@ such as `xdg-desktop-portal-gtk`, `-kde` or `-gnome`) and, when there is no
 portal, runs `zenity`. GNOME, KDE and most other full desktops have a portal
 already. On a system with neither, IRIS says so in a window instead of opening
 a chooser: install one of them, or type the path into the field next to the
-📁 button. The AppImage carries the `libdbus` it needs to reach the portal, so
-it works on hosts whose own `libdbus` is missing or 32-bit.
+📁 button. The GTK app uses GTK's own file chooser, which reaches the portal
+through GIO. The AppImage carries `libdbus` as well, so the portal is reachable
+on hosts whose own `libdbus` is missing or 32-bit, and it carries the Adwaita
+icon theme, so GTK's own controls draw on a host that has no Adwaita.
 
 The platform list includes every core profile: Indy, Indigo2 (IP22 and IP28),
 O2, Octane, Origin 200, Origin 2000, Onyx2, Fuel, Tezro, Origin 3200 and
@@ -166,7 +172,7 @@ The control column holds, top to bottom: the drop-down menus, the capture
 button and hint, the configuration editor, and a status footer (run state,
 machine name, MIPS, kernel tick **Hz**, graphics FIFO depth, and the **NET**
 light for the internal network, or "No network" on a machine with
-`[network] mode = "off"`).
+a `none` device at `ethernet`).
 
 ### Menus
 
@@ -302,12 +308,36 @@ PCAP-mode NFS IP).
 
 ---
 
+### The Windows app
+
+`iris-win32` is the native Windows front end, written against Win32 with
+Direct2D instead of egui. Build and run it from a checkout with
+`cargo run -p iris-gui-win32 --release`. It is what the Windows installer
+and portable zip carry, on x64 and arm64; installing over an older IRIS
+replaces `iris-gui.exe` with `iris-win32.exe`.
+
+It has a menu bar (File, View, Machine, Devices, Tools, Help), a command bar
+whose buttons follow what the machine is doing, the library on the left, the
+machine's page or its screen on the right, and a status bar with a light for
+each device. It follows the system's light or dark setting and accent colour.
+A click on the guest's screen captures the mouse and keyboard and Ctrl+Alt
+releases them; Settings can switch the pointer to Follow mode instead. F11 is
+full screen. [docs/gui-shell-win32.md](docs/gui-shell-win32.md) describes how
+it is built and what it does not do yet.
+
+---
+
 ### The Linux app
 
 `iris-gtk` is the native Linux front end, written with GTK 4 and libadwaita
 instead of egui. It needs GTK 4.12 and libadwaita 1.5 or newer. Build and run
-it from a checkout with `cargo run -p iris-gui-gtk --release`; the Linux
-packages still ship the egui app for now.
+it from a checkout with `cargo run -p iris-gui-gtk --release`.
+
+It is what the Linux downloads carry: the AppImage, the deb, the rpm, the Arch
+package and the tarball, on x64, arm64 and riscv64. Their names did not change
+(`IRIS-gui-linux-<arch>-<version>`), and neither did the deb's and rpm's
+package name, so installing one upgrades an older IRIS in place; what changed
+is the program inside, `/usr/bin/iris-gui` becoming `/usr/bin/iris-gtk`.
 
 It has the library as a sidebar, with the machines grouped by family and by
 the folders you make, each row showing the machine's picture, its model and
@@ -402,7 +432,8 @@ mouse is not captured). **Scale to Fit** keeps the aspect ratio and
 drawn, so there is no black around it and nothing to scroll. Full screen (the
 window's green button) gives the display the whole screen: it hides the
 toolbar and menu bar until the pointer reaches the top, puts the library away
-(the pointer at the left edge slides it in over the display) and slides the
+(the pointer at the left edge slides it in over the display; the library
+button brings back the sidebar) and slides the
 status bar down to a thin line, bringing it back when the pointer comes near
 the bottom edge. In a window, with the library hidden, the pointer at the
 window's left edge slides it in as a floating panel. A disk's or CD-ROM's
@@ -600,10 +631,11 @@ On Windows, `iris::crash_diag` records otherwise-silent deaths (e.g.
 
 ### Single instance and TCP ports
 
-iris binds the monitor (`8888`) and two serial listeners (`8880` channel A,
-`8881` channel B / ttyd1) on loopback, so two emulators can't share a host
-unless their configs give them other ports (`monitor_port`, `serial_port_a`,
-`serial_port_b`; the serial console window follows `serial_port_b`). On
+iris binds the monitor (`8888`) and the serial listeners (`8880` and `8881`, the
+L1 on `8882` where there is one) on loopback, so two emulators can't share a host
+unless their configs give them other ports (`monitor_port` and the `serial`
+devices' `tcp:` backends, which the Host ports settings edit; the serial console
+window follows `machine.console`). On
 startup iris-gui terminates a still-running previous instance (Unix; tracked
 with a pidfile) to reclaim those ports. A crashed instance needs no cleanup —
 the OS frees its ports.
@@ -629,8 +661,7 @@ These cases are treated as safe:
 - **CHD** (`*.chd`) — writes go to a `.diff.chd` sidecar; the base CHD is
   never modified.
 
-"Send IRIX halt" uses the machine's channel B port (`serial_port_b`, default
-`8881`) and writes `halt\n`. This requires a guest shell ready to accept it.
+"Send IRIX halt" uses the machine's console port and writes `halt\n`. This requires a guest shell ready to accept it.
 
 ### NVRAM persistence
 
@@ -688,7 +719,7 @@ reclaims them at exit). The same bound is applied on **Quit**.
 
 ```
 iris/
-├── Cargo.toml         [workspace] iris, iris-gui, iris-hostcall, iris-checks, iris-prom, iris-gui/frontends/{appkit,gtk4}; iris-hostgl and iris-audio excluded
+├── Cargo.toml         [workspace] iris, iris-gui, iris-hostcall, iris-checks, iris-prom, iris-gui/frontends/{appkit,gtk4,win32}; iris-hostgl and iris-audio excluded
 ├── src/               iris library + CLI
 └── iris-gui/
     ├── Cargo.toml     the egui app; depends on iris with gpujit and on iris-gui-core
@@ -722,6 +753,8 @@ iris/
     │   └── scripts/bundle.sh   builds the AppKit "IRIS.app" and its DMG
     ├── frontends/gtk4/     iris-gui-gtk: the native Linux shell, GTK 4 and
     │                       libadwaita (binary iris-gtk)
+    ├── frontends/win32/    iris-gui-win32: the native Windows shell, Win32 and
+    │                       Direct2D (binary iris-win32)
     └── src/           the egui shell
         ├── main.rs            App: control column, menus, modals, update loop
         ├── input.rs           capture, egui → PS/2 keyboard+mouse pump
@@ -747,7 +780,8 @@ preferences are lists of fields the controller builds; a shell draws each
 field kind once and reports a control by its id.
 `iris-gui/scripts/check-boundaries.sh` fails when the core names a UI toolkit
 or a controller spawns a thread, and counts what the shells still reach past
-the controllers for.
+the controllers for. [docs/gui-architecture.md](docs/gui-architecture.md)
+explains the design and links to a page for each shell.
 
 ### Thread model
 

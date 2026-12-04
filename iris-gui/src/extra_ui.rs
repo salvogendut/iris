@@ -6,7 +6,7 @@ use iris::topology::{slots_take, DeviceFamily, DevicePlacement, MachineSlotKind}
 use iris::devices::{DeviceModel, ConfiguredDevice};
 
 pub use iris_gui_core::model::hardware::{
-    board_supported, builtin_prom, has_nveeprom, mc_machine, new_nvme_path, parse_complete, scsi_name, switch_profile, takes_fibre_card,
+    board_choices, board_label, builtin_prom, has_nveeprom, mc_machine, new_nvme_path, parse_complete, scsi_name, switch_profile, takes_fibre_card,
 };
 
 /// A button filled with `fill` (the green Start, the red Stop, the blue
@@ -33,6 +33,48 @@ fn port(ui: &mut Ui, label: &str, value: &mut Option<u16>) {
             *value = (n != 0).then_some(n);
         }
     });
+}
+/// The port that serves CI and the console window, from the ones the machine has; the first is its own.
+fn console_port(ui: &mut Ui, cfg: &mut MachineConfig) {
+    let names = iris::dev::serial_dev::consoles(cfg.machine.profile);
+    ui.horizontal(|ui| {
+        ui.label(t!("extra-console-select"));
+        ComboBox::from_id_salt("console_port").selected_text(cfg.machine.console.as_deref().unwrap_or(&names[0])).show_ui(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                if ui.selectable_label(cfg.machine.console.as_deref().unwrap_or(&names[0]) == name, name).clicked() {
+                    cfg.machine.console = (i != 0).then(|| name.clone());
+                }
+            }
+        });
+    });
+}
+/// Each serial port's Unix socket and log file; its TCP port is under Host ports.
+fn serial_ends(ui: &mut Ui, cfg: &mut MachineConfig) {
+    use iris::dev::serial_dev::{SerialDeviceConfig, SerialKind};
+    for (n, default) in iris::dev::serial_dev::ports(cfg.machine.profile) {
+        let at = format!("serial{n}");
+        let entry = cfg.devices.iter().position(|d| d.at.as_deref() == Some(&at));
+        let mut line = match entry.map(|i| &cfg.devices[i].device) {
+            None => SerialDeviceConfig { kind: SerialKind::Line, backend: default.map(|p| format!("tcp:{p}")).into_iter().collect(), ..Default::default() },
+            Some(DeviceModel::Serial(s)) if s.kind == SerialKind::Line => s.clone(),
+            Some(_) => continue,
+        };
+        let mut changed = false;
+        for (kind, label) in [("unix", t!("extra-serial-socket", line = at.clone())), ("log", t!("extra-serial-log", line = at.clone()))] {
+            let old = line.end(kind).map(str::to_string);
+            let mut value = old.clone();
+            text(ui, &label, &mut value);
+            if value != old {
+                line.set_end(kind, value.as_deref());
+                changed = true;
+            }
+        }
+        match (changed, entry) {
+            (false, _) => {}
+            (true, Some(i)) => cfg.devices[i].device = DeviceModel::Serial(line),
+            (true, None) => cfg.devices.push(ConfiguredDevice::new(&at, DeviceModel::Serial(line))),
+        }
+    }
 }
 /// A labelled picker over `choices`, each shown by its configuration spelling.
 fn choice<T: serde::Serialize + serde::de::DeserializeOwned + Copy>(
@@ -107,13 +149,17 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                         }
                     });
             });
-            text(ui, &t!("extra-graphics-flash"), &mut cfg.graphics.flash);
+            if let Some(mut board) = cfg.graphics_entry().filter(|b| b.model.kona().is_some()) {
+                let before = board.flash.clone();
+                text(ui, &t!("extra-graphics-flash"), &mut board.flash);
+                if board.flash != before {
+                    cfg.set_graphics(Some(board));
+                }
+            }
         });
         ui.collapsing(t!("extra-connections"), |ui| {
-            text(ui, &t!("extra-socket-a"), &mut cfg.serial_socket_a);
-            text(ui, &t!("extra-socket-b"), &mut cfg.serial_socket_b);
-            text(ui, &t!("extra-log-a"), &mut cfg.serial_log_a);
-            text(ui, &t!("extra-log-b"), &mut cfg.serial_log_b);
+            console_port(ui, cfg);
+            serial_ends(ui, cfg);
             choice(
                 ui,
                 &t!("extra-log-timestamps"),
@@ -132,9 +178,20 @@ pub fn show(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
             if !mc_machine(cfg.machine.profile) {
                 modes.push(NetMode::Off);
             }
-            choice(ui, &t!("extra-network-mode"), "network_mode", &mut cfg.network.mode, &modes);
-            text(ui, &t!("extra-mac"), &mut cfg.network.mac);
-            text(ui, &t!("extra-stream"), &mut cfg.network.stream);
+            let net = cfg.net_end();
+            let (mode, arg) = net.end().map_or((NetMode::Nat, None), |(m, a)| (m, a.map(String::from)));
+            let (mut new_mode, mut mac) = (mode, net.mac.clone());
+            let peer = arg.clone().filter(|_| mode == NetMode::Stream);
+            let mut stream = peer.clone();
+            choice(ui, &t!("extra-network-mode"), "network_mode", &mut new_mode, &modes);
+            text(ui, &t!("extra-mac"), &mut mac);
+            text(ui, &t!("extra-stream"), &mut stream);
+            if new_mode != mode {
+                cfg.set_net(new_mode, None);
+            } else if mac != net.mac || stream != peer {
+                let arg = if mode == NetMode::Stream { stream } else { arg };
+                cfg.set_net_end(iris::config::NetDevice::of(mode, arg.as_deref(), mac));
+            }
             let mut hold = cfg.network.rx_hold.unwrap_or(true);
             if ui.checkbox(&mut hold, t!("extra-rx-hold")).changed() {
                 cfg.network.rx_hold = Some(hold);
@@ -197,13 +254,6 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
             MachineProfile::FuelIp34 => {
                 let s = &mut cfg.fuel;
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "fuel_console",
-                    &mut s.console,
-                    &[Ip35Console::L1, Ip35Console::Ioc3A, Ip35Console::Ioc3B],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
                 text(ui, &t!("extra-l1-revision"), &mut s.l1_revision);
@@ -214,23 +264,8 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
             MachineProfile::TezroIp53 => {
                 let s = &mut cfg.tezro;
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "tezro_console",
-                    &mut s.console,
-                    &[
-                        TezroConsole::L1,
-                        TezroConsole::Ioc4A,
-                        TezroConsole::Ioc4B,
-                        TezroConsole::Ioc4C,
-                        TezroConsole::Ioc4D,
-                    ],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
-                port(ui, &t!("extra-port-c"), &mut s.serial_port_c);
-                port(ui, &t!("extra-port-d"), &mut s.serial_port_d);
             }
             MachineProfile::Origin3200Ip35 => {
                 let s = &mut cfg.origin3200;
@@ -242,17 +277,6 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
                     }
                 });
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "origin_console",
-                    &mut s.console,
-                    &[
-                        Ip35Console::L1,
-                        Ip35Console::Ioc3A,
-                        Ip35Console::Ioc3B,
-                    ],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
                 text(ui, &t!("extra-l1-revision"), &mut s.l1_revision);
@@ -268,17 +292,6 @@ fn platform(ui: &mut Ui, cfg: &mut MachineConfig) {
                     }
                 });
                 text(ui, &t!("extra-flash"), &mut s.flash);
-                choice(
-                    ui,
-                    &t!("extra-console-select"),
-                    "onyx_console",
-                    &mut s.console,
-                    &[
-                        Ip35Console::L1,
-                        Ip35Console::Ioc3A,
-                        Ip35Console::Ioc3B,
-                    ],
-                );
                 port(ui, &t!("extra-l1-port"), &mut s.l1_port);
                 text(ui, &t!("extra-l1-log"), &mut s.l1_log);
                 text(ui, &t!("extra-l1-revision"), &mut s.l1_revision);
@@ -502,7 +515,7 @@ pub fn expansion(ui: &mut Ui, cfg: &mut MachineConfig) {
                 if ui.button(t!("extra-add-disk")).clicked() {
                     let used: Vec<u8> = cfg.loop_disks().into_iter().map(|d| d.0).collect();
                     if let Some(id) = (0..=iris::dev::isp2200::LOOP_ID_MAX).find(|id| !used.contains(id)) {
-                        cfg.devices.push(ConfiguredDevice::new(&format!("{base}/l{id}"), DeviceModel::Scsi(Default::default())));
+                        cfg.devices.push(ConfiguredDevice::new(&format!("{base}/loop{id}"), DeviceModel::Scsi(Default::default())));
                     }
                 }
             }
@@ -547,7 +560,7 @@ fn complete_editor(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
     ui.collapsing(t!("extra-complete"), |ui| {
         ui.label(t!("extra-complete-help"));
         let id = ui.id().with("complete_config");
-        let current = crate::machines::to_toml(cfg).unwrap_or_default();
+        let current = cfg.to_toml(iris::config::Dump::Full).unwrap_or_default();
         let mut draft = ui
             .data_mut(|d| d.get_temp::<Draft>(id))
             .unwrap_or_else(|| Draft {
@@ -586,7 +599,7 @@ fn complete_editor(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                 match parse_complete(&draft.text) {
                     Ok(next) => {
                         *cfg = next;
-                        draft.baseline = crate::machines::to_toml(cfg).unwrap_or_default();
+                        draft.baseline = cfg.to_toml(iris::config::Dump::Full).unwrap_or_default();
                         draft.text = draft.baseline.clone();
                         draft.error.clear();
                     }

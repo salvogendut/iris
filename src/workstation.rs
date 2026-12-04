@@ -55,18 +55,38 @@ pub fn build_headless(mut cfg: MachineConfig) -> Result<Box<dyn Workstation>, St
     Ok(machine)
 }
 
-/// Build the machine `cfg` describes, or say why it cannot be built.
+/// Build the machine `cfg` describes, or say why it cannot be built. The
+/// `[debug] startup` commands have run by the time it returns.
 ///
 /// Construction can put more than a megabyte on the stack, so call this from
 /// a thread with a large one, as `main.rs` and iris-gui do.
 pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
-    let cfg = cfg.resolved()?;
+    let startup = cfg.debug.startup.clone();
+    let keyboard = crate::topology::DevicePlacement::lenient(&cfg, &cfg.devices).keyboard().is_some();
+    let machine = build_machine(cfg)?;
+    if !keyboard {
+        machine.get_ps2().unplug_keyboard();
+    }
+    for line in &startup {
+        eprint!("{}", machine.monitor().run_line(line).map_err(|e| format!("startup {line}: {e}"))?);
+    }
+    Ok(machine)
+}
+
+/// The next `MachineConfig::machine_id`; 0 is no machine.
+static NEXT_MACHINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
+    let mut cfg = cfg.resolved()?;
+    cfg.machine_id = NEXT_MACHINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     cfg.validate_newport_raster_gate()?;
+    crate::devlog::set_slots(&cfg);
     crate::machine::set_emulator_profile(cfg.machine.profile);
     if let Some(line) = host_id_line(&cfg) {
         eprintln!("iris: {line}");
     }
-    match cfg.machine.profile {
+    let shown = Arc::new(cfg.clone());
+    let machine: Result<Box<dyn Workstation>, String> = match cfg.machine.profile {
         crate::config::MachineProfile::FuelIp34 => {
             Ok(Box::new(crate::ip35::machine(&cfg, crate::ip34_machine::node_specs, crate::ip34_machine::build_io)?))
         }
@@ -87,7 +107,10 @@ pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
             Ok(Box::new(crate::ip27::machine(&cfg, crate::ip27_machine::node_specs, crate::ip27_machine::build_io)?))
         }
         _ => Ok(Box::new(Machine::try_new(cfg)?)),
-    }
+    };
+    let machine = machine?;
+    machine.monitor().set_config(shown);
+    Ok(machine)
 }
 
 #[cfg(test)]
@@ -267,11 +290,11 @@ pub trait Workstation: Send {
 
     // ---- host interfaces ----
 
-    /// The display of the first graphics head, or None when headless.
-    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>>;
-    /// The second head's display, on machines that can have one.
-    fn get_display_head1(&self) -> Option<Arc<dyn GfxDisplay>> {
-        None
+    /// The display of graphics head `n`, or None when the machine has no such head.
+    fn display(&self, n: usize) -> Option<Arc<dyn GfxDisplay>>;
+    /// The display of the first graphics head, or None when no board is fitted.
+    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>> {
+        self.display(0)
     }
     /// The keyboard and mouse the host window types into.
     fn get_ps2(&self) -> Arc<Ps2Controller>;
@@ -601,6 +624,7 @@ pub type MachineSlot = Arc<Mutex<MachineRef>>;
 /// fatal, since the process is going away either way.
 pub fn stop_and_flush(machine: &mut dyn Workstation, at: &str) -> Flushed {
     stop_flushing(machine, |m| m.stop(), |m| m.flush_disks(), at);
+    crate::devlog::DEVLOG.sync();
     Flushed(())
 }
 
@@ -858,8 +882,8 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-/// How many exits `IRIS_NO_EXIT_ON_POWEROFF` has turned into returns, for the
-/// tests that wait for one.
+/// How many exits `IRIS_NO_EXIT_ON_POWEROFF` has turned into returns (and
+/// developer-build power-offs, which never exit), for the tests that wait for one.
 #[cfg(test)]
 pub(crate) static EXIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -906,6 +930,7 @@ pub fn exit_process(at: &str, code: i32, stop_and_flush: impl FnOnce() -> Flushe
         crate::console_edit::restore_terminal();
     }
     let Flushed(()) = stop_and_flush();
+    crate::devlog::DEVLOG.sync();
     if !exiting {
         eprintln!("iris: exit at {at} suppressed (IRIS_NO_EXIT_ON_POWEROFF)");
         #[cfg(test)]
@@ -999,7 +1024,11 @@ pub(crate) fn register_system_controller(
                             let _ = flush();
                         }
                         #[cfg(feature = "developer")]
-                        let _ = flush();
+                        {
+                            let _ = flush();
+                            #[cfg(test)]
+                            EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -1185,7 +1214,7 @@ mod placement_tests {
                 P::Origin200Ip29 | P::Origin2000Ip27 | P::Onyx2Ip27 => crate::ip27::test_support::config(p, &dir, 1),
                 P::FuelIp34 => crate::ip35::test_support::fuel_config(&dir),
                 P::TezroIp53 => crate::ip35::test_support::tezro_config(&dir, 1),
-                _ => crate::display_stop_tests::config(&dir, p, if p.ip28() { GraphicsBoard::SolidImpact } else { GraphicsBoard::default_for(p) }),
+                _ => crate::display_stop_tests::config(&dir, p, if p.ip28() { Some(GraphicsBoard::SolidImpact) } else { p.default_board() }),
             };
             cfg.headless = true;
             let disk = dir.join("disk.raw");
@@ -1194,9 +1223,10 @@ mod placement_tests {
             let dev = ScsiDeviceConfig { path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default() };
             cfg.devices = buses.iter().map(|b| ConfiguredDevice::new(&format!("{}/t1", b.1), DeviceModel::Scsi(dev.clone()))).collect();
             assert_eq!(cfg.disks().len(), buses.len(), "{p:?}");
-            let built = crate::display_stop_tests::big_stack(move || super::build(cfg).map(|m| m.disk_activity().len()));
-            let n = built.unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            let built = crate::display_stop_tests::big_stack(move || super::build(cfg).map(|m| (m.disk_activity().len(), m.get_ps2().has_keyboard())));
+            let (n, keyboard) = built.unwrap_or_else(|e| panic!("{p:?}: {e}"));
             assert!(n >= buses.len(), "{p:?}: {n} disk buses for {} in the map", buses.len());
+            assert!(!keyboard, "{p:?}: headless leaves the keyboard unplugged");
         }
     }
 }

@@ -38,14 +38,77 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Front ends
 
+- `iris --tui` builds a configuration in the terminal: open, convert and save `iris.toml` files, pick the machine,
+  add and edit devices at its slots, then run it straight into the monitor console. All machines.
+- `iris --tui`: a device form lists the types that fit its slot and the values of keys that have few; `m` sets the
+  processor, processors per board, node boards, cache model, clock and reported ids; a first run with no `iris.toml`
+  builds a machine and asks for a name when it is saved.
+- `[machine] prid` and `fpu_prid` set the processor and FPU ids the guest reads. All machines.
+- `[machine] clock_multiplier` sets the processor-to-system clock ratio an R4400 or R5000 reports (default 2).
+  Indy, Indigo2 and O2.
+- With the shadow cache model (the default in jitv2 builds), the R4400's secondary cache now sizes as 1 MB in
+  the PROM's `hinv` and in IRIX. It sized as 128 KB before. Indy and Indigo2.
+- The apps again read preferences written before machines moved to their own
+  TOML files. A disk with no fixed size was a JSON `null`, which the older
+  `[scsi.N]` tables cannot hold, so the whole preferences file failed with a
+  TOML error: the library stayed empty and no machine could be added. Every
+  front end and the sandboxed Mac build were affected, from any build older
+  than October.
+- One machine an older preferences file holds that this version cannot read no
+  longer locks the application. The machines that do read are moved to the new
+  format, the one that does not is named in the library with its error, its
+  settings stay in `gui.json.pre-toml.bak`, and new machines can be made as
+  usual. Only a preferences file that cannot be read or written at all still
+  stops changes to the library.
+- A setting an older machine carries that this version has no replacement for
+  is now dropped, and named in the log, instead of making the file unreadable.
+  A retired key is still meant to be folded into its replacement; this is only
+  the net under that.
+- The older `[audio] cpal_buffer_frames` is read again, as the `latency_ms` it
+  became: a 960-frame buffer is 20 ms at 48 kHz. It had been silently ignored.
+- `[o2] control_port`, retired in November, now says what to write instead
+  (`ci = true` and `iris-ci`) rather than only that the key is unknown.
+- Configuration files take a `schema` version key. Nothing writes it yet, by
+  design: an older IRIS would refuse a key it has never seen, so this version
+  learns to read the stamp and a later one may start writing it. A file
+  stamped newer than the build reading it now says to update IRIS instead of
+  failing on whichever key it did not recognise.
+- A native Windows front end, `iris-win32`, over the same controllers as the
+  Mac and Linux apps: menu bar, library, machine page, guest display with
+  mouse capture, settings, the New Machine wizard, the disk browser and the
+  smaller windows, in the system's light or dark colours. Build it with
+  `cargo run -p iris-gui-win32 --release`.
+- The Windows downloads carry `iris-win32` instead of the egui app: the
+  installer and the portable zip, on x64 and arm64. Their names did not change
+  and the installer upgrades an older IRIS in place, removing `iris-gui.exe`.
+- Mac: in full screen the library button and menu item show and hide the
+  real sidebar rather than the floating panel (the left edge still slides
+  the panel in), the toolbar has no divider and gap after the library
+  button while the sidebar is hidden, and the status bar's "to release"
+  hint is in the quieter colour of the bar's other notes.
+- The Windows arm64 downloads are built without the CPU JIT (`jitv2`) for
+  now: in a Windows 11 ARM virtual machine the guest stalled (an empty PROM
+  textport for a second or more, 0-1 MIPS, "Halted, safe to stop" while
+  running) and ran normally with the JIT off. The x64 downloads and the
+  arm64 Mac and Linux ones keep it.
+- `iris-win32` no longer waits for the display's refresh each time it draws.
+- Newport's screen no longer crawls on a host with few free cores, such as a
+  virtual machine (seen in VMware on Windows 11 ARM), while the MIPS readout
+  reads high. A guest waiting for the graphics board kept the core the board's
+  thread needed; it now gives it up. Pinned to one core, the PROM's menu drew
+  in over 30 seconds instead of one.
 - A native Linux front end, `iris-gtk`, built with GTK 4 and libadwaita over
   the same controllers the Mac app uses: the machine library as a sidebar,
   the machine page with its last screen and saved states, the status bar's
   device lights, the guest display, the machine settings, the New Machine
   wizard, Preferences, the serial console, Check Networking, the camera test
   and the help pages. It needs GTK 4.12 and libadwaita 1.5. Build it with
-  `cargo run -p iris-gui-gtk --release`; the Linux packages still ship the
-  egui app.
+  `cargo run -p iris-gui-gtk --release`.
+- The Linux downloads carry `iris-gtk` instead of the egui app: the AppImage,
+  deb, rpm, Arch package and tarball on x64, arm64 and riscv64. Their names
+  did not change, and neither did the deb's and rpm's package name, so
+  installing one upgrades an older IRIS in place; the program it installs is
+  now `/usr/bin/iris-gtk`.
 - The mouse follows the host pointer over the Linux app's display instead of
   being captured: GTK 4 offers no pointer lock, and Wayland only through
   protocols it does not expose.
@@ -89,9 +152,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   launch; `log` output goes to monitor clients, or to a file with
   `log <module> file PATH`. `IRIS_IP32_HOT` is gone too; its counters were
   never shown anywhere.
-- The CPU `debug` command is gone: `log mips mask insn` and `log mips on`
-  print each instruction `run` and `step` execute, and `log mips file PATH`
-  writes them to a file.
+- The CPU `debug` command is gone: `log mips.insn on` prints each instruction
+  `run` and `step` execute, and `log mips file PATH` writes them to a file.
 - `phys trace` and the physical `trace` alias are gone: `log phys on` logs
   every physical bus access. That and the `hit` category of `log l1i` and
   `log l1d` need a `developer` build; before, every build but `lightning` paid
@@ -100,16 +162,64 @@ hashes are given where a change is easiest to understand by reading the commit.
   address, TLB writes, GPR watch) and the `cp0` category of `log mips` are
   gone, as is the stderr line printed on every R10000 secondary-cache
   Index_Load_Tag. Only the TLB-write trace has a replacement:
-  `log mips mask tlb` in a `developer` build. Cache ops, the watch window
+  `log mips.tlb on` in a `developer` build. Cache ops, the watch window
   and the exception address have none.
   `bp add ADDR if REG==VAL` breaks at a PC on a register value, but nothing
   reports every write to a register, so it replaces `IRIS_IP28_WATCHGPR`
   only in part.
+- `--startup COMMAND` (repeatable) and `[debug] startup = [...]` run monitor
+  commands once the machine is built, before the CPU starts. A command that
+  fails fails the build; a reset or a snapshot load does not run them again.
+  They replace the board trace and recording variables, which are gone:
+  - `IRIS_REX3_TRACE` and `IRIS_REX3_REC`: `--startup "rex trace FILE"` and
+    `--startup "rex rec FILE"`.
+  - `IRIS_MGRAS_TRACE` and `IRIS_MGRAS_REC`: `--startup "mgras trace FILE"`
+    and `--startup "mgras rec FILE"`.
+  - `IRIS_ODSY_TRACE` and `IRIS_ODSY_REC`: `--startup "vpro trace FILE"` and
+    `--startup "vpro rec FILE"`. The replay tests' trace is now
+    `VPRO_REPLAY_TRACE`.
+  - `IRIS_O2_TRACE`: `--startup "re trace FILE"`.
+  - `IRIS_IP32_RE_TRACE` and `o2 retrace PATH`: `--startup "re rec FILE"`
+    (`gputrace` builds) writes the same register writes from the moment it
+    starts. It has no look-back: the old variable kept the last N writes to
+    dump after a glitch, and nothing replaces that.
+- Some default console lines are quiet now. `MC: GIO Timeout` (stderr) is shown
+  by `log mc`, and `Rex3: Resolution changed` (stdout) by `log rex3`. The IP28
+  `guest writes MEMCFG0/1` stderr lines are deleted. `MC: CPU Error` still
+  prints on stderr. REX3's "unhandled" stderr lines now stop after 8 per
+  register and access kind.
+- One pattern names trace points everywhere: `log heart,l1d.*,-l1d.hit on`,
+  `--log PATTERN` and `[debug] log`. `IRIS_DEBUG_LOG` and `[debug] debug_log`
+  are replaced by `--log` and `[debug] log` (the old key still loads), and
+  `log MODULE mask CATEGORY|HEX` by `log MODULE.CATEGORY on`; the `pdma`
+  categories are now one per channel (`pdma.hal0`, `pdma.enet*`). The Perfetto
+  categories, the `rex`, `gr2`, `mgras`, `vpro` and O2 `trace` class lists and
+  the `exception` command take the same patterns; a name matching nothing is an
+  error, where the `rex`, `gr2`, `mgras` and O2 lists used to select everything.
+- A pattern can name a device slot (`hpc3/c1`, `xio15/pci0/2`, `slot_b`) in
+  place of its modules, for `log`, `--log`, `[debug] log` and `startup`.
+
+### Keyboard
+
+- `headless` unplugs the keyboard, through a `keyboard` slot and device that
+  `--list-slots` shows (not on the Origin 200, Origin 2000 and Onyx2, which
+  have none), so a PROM that finds none can use its serial console. The O2
+  already did; the others kept their keyboard.
+- `headless` no longer drops the Indy's and Indigo2's Newport. Leave graphics
+  out with a `none` entry at `graphics`; the bench and cpu-test machines and
+  the snapshot fixtures do.
 
 ### Serial ports
 
+- A port's host ends are a `serial` device at it: `backend` is one string or a
+  list of `tcp:PORT`, `unix:PATH` and `log:PATH`. A port with no entry keeps its
+  default listener, and under `--ci` every port but the console takes any free
+  TCP port. `machine.console` names the console port (`serial1`, `serial2`, `l1`).
+  The older `serial_port_*`, `serial_socket_*` and `serial_log_a`/`_b` keys and
+  options still load as an end of the entry at their channel's port; `serial_port_c`/`_d`
+  are refused.
 - A serial port can carry a device in place of its socket, on every machine:
-  `[[devices]]` entries at `serialN` (IRIX's `/dev/ttydN`). `hostserial`
+  `[[devices]]` entries at `serialN`, the number printed on the machine's case. `hostserial`
   passes a host serial port through with the guest's rate, framing and modem
   lines, so a Spaceball works with IRIX's Magellan driver as on the
   machine's own connector.
@@ -121,7 +231,37 @@ hashes are given where a change is easiest to understand by reading the commit.
   programs through their prescaler, including the half steps MIDI's 31250
   needs.
 
+### Ethernet
+
+- The Ethernet's host end and MAC are a `net` device at `ethernet`, on every
+  machine: `backend` is `nat`, `pcap:IFACE`, `stream:tcp:IP:PORT` or
+  `stream:unix:PATH`, and a port with no entry is NAT. `type = "none"` at
+  `ethernet` unplugs it, and the port then has the machine's own MAC.
+  `[network]`'s `mode`, `pcap_interface`, `stream` and `mac` are read with a
+  warning and saved as the entry, as are the `--net-mode` and
+  `--pcap-interface` flags, which replace the file's entry. An older key that
+  is not its default, beside an entry at the port, is an error. `tftp_dir`,
+  `rsh_dir`, `rx_hold` and `nfs_pcap_ip` stay.
+
+### Audio
+
+- A sound chip's host output is an `audio` device at its `audio` port (an
+  ICE1724 card's is `CARD/audio`): `backend` is `default`, `pulse`, `wasapi`,
+  `coreaudio`, `null` or `file:PATH`, with `prebuf_ms`, `latency_ms` and
+  `channels`. A port with no entry plays to the host; `type = "none"` keeps the
+  chip and drops its sound. The `[audio]` table is read with a warning and saved
+  as the entry (an error beside one at the port), as is `--audio-host`, which
+  replaces the file's entry.
+- A serial `midi_synth` plays where its own `backend` says (the same values),
+  not where the machine's sound goes, so it works on machines with no sound
+  port. `[audio] host` and `file` no longer reach it.
+
 ### IndyCam
+
+- The camera is a `camera` device at the Indy's `video` input: `backend` is
+  `webcam:N`, `test_pattern` or `black`, and `standard` is `ntsc` or `pal`. No
+  entry, no camera, as before. The `[vino]` table is read with a warning and
+  saved as the entry; beside an entry at the port it is an error.
 
 - The host camera works with cameras that offer only MJPEG, NV12, RGB or gray
   at a usable size, such as high-resolution laptop webcams on Windows
@@ -145,6 +285,18 @@ hashes are given where a change is easiest to understand by reading the commit.
   rates, on machines with or without a display), `ports` (every host socket
   iris listens on), and `watch <command>` to keep any command's answer
   updating on one line.
+- The monitor's `devices` prints the machine's slots as a tree: what is in each, whether it is
+  built-in, a default or from your config, and what each serial port is connected to. It
+  replaces `serial map`. `iris --list-slots` prints the same tree before a machine runs, in
+  box characters and colour on a terminal that shows them, plain ASCII otherwise.
+- Older config keys that still load (`[scsi.N]`, `[o2]`, `[impact]`, `[ultra64]`, `[virtio_*]`, `[graphics]`,
+  `serial_*`, `test_device`) are declared in one table, and a run that read any of them, or `--graphics`,
+  prints one line naming them instead of one line per group; `--config-dump FILE` writes the file in the current form.
+  `[octane] graphics` is now refused when the file is read, with the board to write, not at validation.
+- `--config-show` prints, and `--config-dump FILE` writes, the effective config as a short
+  iris.toml holding only what differs from the machine's defaults, with every device at the
+  slot it took; the monitor's `config show` and `config dump PATH` do the same for a running
+  machine. The GUI saves machines with the same writer.
 - `screen hash` prints a blake3 of the composed screen on any machine with a
   display, so two runs can be compared without a PNG.
 
@@ -201,6 +353,23 @@ hashes are given where a change is easiest to understand by reading the commit.
   TrueColor X windows draw their colour; they came out as a red ramp. Same
   on the CPU, the REX3 JIT and the GPU raster.
 
+### Graphics boards by slot
+
+- Every graphics board is a `[[devices]]` entry: `newport`, `express`, `impact`, `vpro` or `kona`, with a
+  `model` (`xz`, `solid`, `v12`, `ir2e`), and `raster_managers`, `flash` and `resolution` where the board
+  has them. `type = "none"` at `graphics` leaves the slot empty. `[graphics] board`, `heads`, `resolution` and
+  `flash` and `--graphics` still load: iris turns them into the entries, names them in its one line on
+  start, and iris-gui writes the new form when it saves.
+- An Octane takes a second graphics board, a `vpro` or `impact` entry, in any other XIO slot (`slot_cd`,
+  `slot_b`, `slot_c` or `slot_d`), as SGI's Dual Head module has it for the Octane2. The CI socket's `screenshot`
+  takes `head=N`, and the GUI shows both heads side by side for any machine with a second head. A two- or four-processor Tezro takes a second VPro at `xio13`;
+  its other untested XIO ports (8, 9 and 14) are gone, as the board has two slots. A Fuel or Onyx2 deskside has one graphics slot and refuses a second board with the manual's reason. An Indigo2 takes a second Newport beside any graphics board, and a second IMPACT at `gio0`.
+- An Octane's IMPACT board now reports at XIO widget 12 (slot A) as on real Octanes, where it was at widget 11;
+  snapshots of an Octane with an IMPACT board taken before cannot be loaded.
+- With two boards of one kind the monitor takes a slot first for the trace and recording commands too:
+  `vpro slot_cd trace FILE`, `mgras gio0 rec FILE`, `rex gio0 trace FILE`. The numbered commands of a second
+  Newport head (`rex1`, `vc21` and so on) are gone; a bare command still means the first board.
+
 ### Disks and cards by slot
 
 - Disks, CD-ROMs, DaynaPorts and cards are `[[devices]]` entries with an
@@ -243,6 +412,15 @@ hashes are given where a change is easiest to understand by reading the commit.
   drawing no longer turns into black and white stripes on Indy and Indigo2
   Newport. SideFX PRISMS's "smooth" and "facet" views now draw correctly
   (issue #798).
+
+### CPU
+
+- IRIX spends less host time on address translation: raising or lowering the
+  interrupt mask no longer empties the CPU's translation cache, which halves
+  translation misses on a busy 4-CPU Tezro. All machines.
+- TLB refills that keep the address space, and exceptions taken while one is
+  already being handled, no longer empty the CPU's translation cache. All
+  machines.
 
 ### jitv2 compile order
 
@@ -676,6 +854,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Storage
 
+- Windows hosts: flushing a read-only raw image no longer reports access
+  denied, on any emulated machine.
 - Indy and Indigo2 under NetBSD (and other drivers that arm the DMA channel
   after starting a transfer): a SCSI data phase now starts when the driver
   arms the channel, not on a 100 µs poll after it (issue 346).
@@ -926,6 +1106,10 @@ image) where the guest test suites showed they differed:
   and atomchild); `j2 gprcache [N]` or `IRIS_GPRCACHE` sets how many, 0 is off.
 - A jitv2 build no longer runs PROM code slower than the interpreter: a Tezro
   or Fuel reaches the System Maintenance Menu sooner.
+- A jitv2 build no longer runs code slower than the interpreter while it waits
+  for the compiler: the dispatch gate no longer writes shared per-page state on
+  every instruction, so code that has not been compiled yet runs at
+  interpreter speed. All machines.
 - `[jitv2] cache = true` stores and reuses compiled pages with the default
   settings; it stored nothing before.
 - On Windows a jitv2 machine no longer reserves 512 MiB of the commit limit

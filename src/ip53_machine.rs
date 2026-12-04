@@ -2,7 +2,7 @@
 //! bridge and the IO9's IOC4, ISP12160 and BCM5701, with Iris's CPU thread, monitor and console.
 //!
 //! Selected with `[machine] profile = "tezro_ip53"`; `[tezro]` selects the processors, console
-//! and flash. The node is the Fuel's ([`NodeBoard`]). `[graphics] board = "v12"` puts a V12 at
+//! and flash. The node is the Fuel's ([`NodeBoard`]). A `vpro` entry with `model = "v12"` puts a V12 at
 //! widget 12 behind the PXBOW. The one-processor board has one PIC at widget 15 (the IO9's, its
 //! PXBOW answering as widget 0); the larger board adds a second at widget 11 and a V12 slot at 12.
 //! Head 0 of the IO9 PIC carries the IOC4 (device 1), a TI bridge (2), the ISP12160 (3) and the
@@ -50,14 +50,13 @@ use crate::dev::ioc4::{Ioc4, Ioc4Config};
 use crate::dev::isp12160::Isp12160;
 use crate::dev::l1::{BoardIdentity, CpuContext, L1Config, DEFAULT_REVISION, L1};
 use crate::dev::pic::{Function, Pic, PIC_ROUTING};
-use crate::dev::serial_host::{CiSerialBackend, SerialBackend};
+use crate::dev::serial_dev::connect_l1_board;
 use crate::devlog::LogModule;
 use crate::hptimer::TimerManager;
 use crate::ip35::presence::PresenceHold;
 use crate::ip35::{attach_vpro, BEDROCK_PORT};
 use crate::xtalk::Upstream;
 use crate::ip35::node::NodeSpec;
-use crate::ip35::serial::{connect_serial_ports, SerialPort};
 use crate::sn::BoardIo;
 use crate::pci::{DevFn, PciToPciBridge, PCI_INTA};
 use crate::topology::MachineSlotKind;
@@ -93,9 +92,11 @@ pub(crate) const IO9_BUS1_SLOTS: &[(u8, MachineSlotKind, Option<&str>)] = &[(1, 
 
 /// The Tezro's slots.
 pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
-    // The V12's port first, the only one known to work; the others are for experiment.
-    for w in [VPRO_WIDGET, 8, 9, 13, 14] {
-        crate::topology::open_slot(s, &format!("xio{w}"), &[crate::topology::DeviceFamily::Gfx], &[]);
+    // The interface board's two XIO slots: the VPro's and the optional one (007-4564-001 p. 38).
+    for w in [VPRO_WIDGET, OPTION_WIDGET] {
+        let at = format!("xio{w}");
+        crate::topology::open_slot(s, &at, &[crate::topology::DeviceFamily::Gfx], if w == VPRO_WIDGET { &["graphics"] } else { &[] });
+        crate::topology::boards(s, &at, &[GraphicsBoard::V12], None);
     }
     crate::topology::pci_bus_slots(s, &format!("xio{IO9_WIDGET}/pci0"), "Tezro IO9 PIC, bus 0", IO9_BUS0_SLOTS);
     // The ISP12160's two channels.
@@ -103,6 +104,7 @@ pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
         crate::topology::scsi_bus_slots(s, &format!("xio{IO9_WIDGET}/pci0/{SCSI_DEVICE}/c{c}"), "isp12160 channel", 15);
     }
     crate::topology::pci_bus_slots(s, &format!("xio{IO9_WIDGET}/pci1"), "Tezro IO9 PIC, bus 1", IO9_BUS1_SLOTS);
+    crate::topology::open_slot(s, &format!("xio{IO9_WIDGET}/pci0/{ETH_DEVICE}/ethernet"), &[crate::topology::DeviceFamily::Net], &["ethernet"]);
     let behind_ti = format!("xio{IO9_WIDGET}/pci0/{TI_BRIDGE_DEVICE}/pci0");
     crate::topology::pci_bus_slots(s, &behind_ti, "TI PCI2050 secondary bus", &[(AUDIO_DEVICE, MachineSlotKind::PCI_SLOT, None)]);
 }
@@ -290,9 +292,6 @@ const fn board(name: &'static str, part: &'static str, revision: &'static str) -
 /// synthetic.
 const VPRO_BOARD: BoardIdentity = board("ODY128VERSIONB", "030-1611-001", "C");
 
-/// The serial connections: the L1, then IOC4 ports 0 to 3.
-const SERIAL_PORTS: usize = 5;
-
 /// The Tezro's node of `cpus` processors of `chip`, with `banks_mib`, the L1's identity and the
 /// boot flash in `flash` or volatile; an error for a population the board cannot hold.
 fn spec(
@@ -338,7 +337,7 @@ pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
     let banks = cfg.tezro_memory()?;
     let cpus = usize::from(cfg.machine.cpus());
     let chip = chip(cfg.cpu());
-    let vpro = cfg.graphics_board() == GraphicsBoard::V12;
+    let vpro = cfg.graphics_board() == Some(GraphicsBoard::V12);
     Ok(vec![spec(chip, cpus, &banks, cfg.network().mac, Some(cfg.tezro_system_serial()), vpro, cfg.tezro.flash.as_deref().map(PathBuf::from))?])
 }
 
@@ -351,8 +350,6 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     let running = Population::populated_cpus(cpus)?;
     let timekeeper = Arc::new(Ds1744::new(YearBase::From(1968), timers.clock().clone())?);
     timekeeper.set_nvram_file(Path::new(&cfg.nvram))?;
-    let serial: [Arc<CiSerialBackend>; SERIAL_PORTS] = std::array::from_fn(|_| Arc::new(CiSerialBackend::new()));
-    l1.set_serial_backend(serial[0].clone());
 
     let to_bedrock = |widget| {
         let port = bedrock.inbound(widget);
@@ -370,15 +367,19 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     // The V12's interrupt packets and DMA reach Bedrock IO as the PIC's do. Nothing counts the
     // processors' stores into its graphics page or returns credits for them.
     let mut resolved = crate::topology::DevicePlacement::new(cfg)?;
-    let vpro = (cfg.graphics_board() == GraphicsBoard::V12)
-        .then(|| {
-            let widget = resolved.graphics().and_then(|at| at.xio_port()).map_or(VPRO_WIDGET, |p| p.1);
-            attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, Some(INBOUND_DEVICE)), &status, |vpro| {
+    let mut at_ports: Vec<_> = resolved.boards(false).map(|(_, at)| at.clone()).collect();
+    at_ports.sort_by_key(|at| at.last_number());
+    let vpro = at_ports
+        .into_iter()
+        .map(|at| {
+            let widget = at.xio_port().map_or(VPRO_WIDGET, |p| p.1);
+            let board = attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, Some(INBOUND_DEVICE)), &status, |vpro| {
                 pxbow.attach_widget(widget, vpro).map_err(|e| format!("Tezro V12: {e:?}"))?;
                 Ok(pxbow.route(widget))
-            })
+            })?;
+            Ok((at, board))
         })
-        .transpose()?;
+        .collect::<Result<Vec<_>, String>>()?;
     let pics = if cpus == 1 {
         vec![io9.clone()]
     } else {
@@ -393,9 +394,6 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     };
     let ioc4 = Arc::new(Ioc4::new(timers, Ioc4Config::tezro()));
     ioc4.attach_clock(timekeeper.clone());
-    for (port, backend) in serial[1..].iter().enumerate() {
-        ioc4.set_serial_backend(port, backend.clone());
-    }
     let scsi = Arc::new(Isp12160::new(Isp12160::new_bus(), Isp12160::new_bus(), timers));
     scsi.set_heartbeat(heartbeat.clone());
     // The Ethernet slot drives REQ64#, which the chip samples as reset ends.
@@ -420,19 +418,28 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     resolved.bind_pci(&format!("xio{IO9_WIDGET}/pci0/{TI_BRIDGE_DEVICE}/pci0"), ti.secondary().clone())?;
     let scratch = crate::scsi::attach_without_daynaport(cfg, table, product, &resolved, &buses)?;
     let cards = Arc::new(resolved.build_cards(cfg, timers)?);
-    eprintln!("iris: {}", if vpro.is_some() { cfg.graphics_board().label() } else { "no graphics" });
-    let console_index = cfg.tezro.console.index();
-    connect_serial_ports(cfg, "Tezro", &serial_ports(cfg, l1, &ioc4, &serial), console_index)?;
-    let console = cfg.ci.then(|| serial[console_index].clone());
+    eprintln!("iris: {}", cfg.graphics_board().map_or("no graphics", GraphicsBoard::label));
+    let console = connect_l1_board(
+        cfg,
+        "Tezro",
+        ["IOC4 0", "IOC4 1"],
+        (cfg.tezro.l1_port, cfg.tezro.l1_log.as_deref()),
+        [&|b| l1.set_serial_backend(b), &|b| ioc4.set_serial_backend(0, b), &|b| ioc4.set_serial_backend(1, b)],
+    )?;
+    // Only the first two IOC4 ports have case connectors. An embedding
+    // frontend can also provide transports for the two internal UARTs.
+    for (port, backend) in [(2, &cfg.serial_backends.c), (3, &cfg.serial_backends.d)] {
+        if let Some(backend) = backend {
+            ioc4.set_serial_backend(port, backend.clone());
+        }
+    }
     let mut monitor: Vec<Arc<dyn Device>> = vec![scsi.clone(), ioc4.ps2()];
     for pic in &pics {
         monitor.push(crate::pci::pci_host_commands(&format!("PIC at widget {}", pic.widget_number()), &[pic.bus(0), pic.bus(1)], None));
     }
-    if let Some(vpro) = &vpro {
-        monitor.push(vpro.clone());
-    }
+    monitor.extend(crate::monitor::commands_by_slot(&resolved.slots, vpro.iter().map(|(at, v)| (at.clone(), v.clone() as Arc<dyn Device>)).collect()));
     let mut devices: Vec<Arc<dyn Device>> = Vec::new();
-    devices.extend(vpro.iter().map(|v| v.clone() as Arc<dyn Device>));
+    devices.extend(vpro.iter().map(|(_, v)| v.clone() as Arc<dyn Device>));
     devices.extend([ioc4.clone() as Arc<dyn Device>, eth.clone(), scsi.clone()]);
     let (reset_presence, reset_ioc4, reset_scsi, reset_eth, reset_pics, reset_vpro) =
         (presence.clone(), ioc4.clone(), scsi.clone(), eth.clone(), pics.clone(), vpro.clone());
@@ -456,7 +463,7 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
             for pic in &reset_pics {
                 pic.power_on();
             }
-            if let Some(vpro) = &reset_vpro {
+            for (_, vpro) in &reset_vpro {
                 vpro.power_on();
             }
         }),
@@ -469,7 +476,7 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
         disks: Box::new(move |f| f(&(0..2).filter_map(|channel| disks.bus_for_channel(channel)).collect::<Vec<_>>())),
         disc_changer: Some(scsi),
         scratch,
-        display: vpro.as_ref().map(|vpro| vpro.display()),
+        displays: vpro.iter().map(|(_, v)| v.display()).collect(),
         status: Some(status),
         fasttick: Some(fasttick),
         // The Ethernet holds a reply until the processor that sent the
@@ -482,55 +489,12 @@ pub(crate) fn build_io(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>],
     .with_cards(&cards))
 }
 
-/// The board's serial connections in console order: the L1, then the IOC4's
-/// four ports.
-fn serial_ports(cfg: &MachineConfig, l1: &Arc<L1>, ioc4: &Arc<Ioc4>, serial: &[Arc<CiSerialBackend>; SERIAL_PORTS]) -> Vec<SerialPort> {
-    let [a, b] = cfg.serial_ports();
-    let ioc4 = |port: usize| -> Box<dyn Fn(Arc<dyn SerialBackend>) + Send + Sync> {
-        let ioc4 = ioc4.clone();
-        Box::new(move |backend| ioc4.set_serial_backend(port, backend))
-    };
-    let l1 = l1.clone();
-    vec![
-        SerialPort {
-            label: "L1",
-            port: cfg.tezro.l1_port.unwrap_or(8882),
-            setting: "machine.l1_port",
-            ci: serial[0].clone(),
-            log: cfg.tezro.l1_log.clone(),
-            socket: None,
-            ttyd: None,
-            connect: Box::new(move |backend| l1.set_serial_backend(backend)),
-        },
-        SerialPort { label: "IOC4 0", port: a, setting: "serial_port_a", ci: serial[1].clone(), log: cfg.serial_log_a.clone(), socket: cfg.serial_socket_a.clone().map(|p| (p, "serial_socket_a")), ttyd: Some(3), connect: ioc4(0) },
-        SerialPort { label: "IOC4 1", port: b, setting: "serial_port_b", ci: serial[2].clone(), log: cfg.serial_log_b.clone(), socket: cfg.serial_socket_b.clone().map(|p| (p, "serial_socket_b")), ttyd: Some(4), connect: ioc4(1) },
-        SerialPort {
-            label: "IOC4 2",
-            port: cfg.tezro.serial_port_c.unwrap_or(8883),
-            setting: "machine.serial_port_c",
-            ci: serial[3].clone(),
-            log: None,
-            socket: None,
-            // IRIX makes devices for the IOC4's first two ports only.
-            ttyd: None,
-            connect: ioc4(2),
-        },
-        SerialPort {
-            label: "IOC4 3",
-            port: cfg.tezro.serial_port_d.unwrap_or(8884),
-            setting: "machine.serial_port_d",
-            ci: serial[4].clone(),
-            log: None,
-            socket: None,
-            ttyd: None,
-            connect: ioc4(3),
-        },
-    ]
-}
-
 /// Where the V12 sits: widget 12 behind the PIC that owns widget 0 (QEMU's graphics slot). On the
 /// one-processor board the guide names no widget or route for it; this is inferred.
 const VPRO_WIDGET: u8 = 12;
+/// The optional XIO slot of the two- and four-processor board, where a digital-video board reports in two
+/// inventories; a VPro there is inferred.
+pub(crate) const OPTION_WIDGET: u8 = 13;
 
 #[cfg(test)]
 mod tests;

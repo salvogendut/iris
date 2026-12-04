@@ -11,14 +11,13 @@
 //! attached, with the disks of `[fibre_channel]`, 64-bit data phases), the IOC3 at 4 and USB at 5. Port B
 //! ([`SPARE_PORT`]) is declared and empty.
 //!
-//! The Onyx 3000's `[graphics] board` picks the graphics brick, and `c_bricks` the C-bricks, either
-//! board with one or two. Only ir3's widget 11 is established; the rest is the model's composition.
-//! `board = "ir3"` is a single-pipe G-brick: the pipe sits at widget 11 of the I-brick's XBridge
+//! The Onyx 3000's graphics entry (`kona` or `vpro`) picks the graphics brick, and `c_bricks` the
+//! C-bricks. Only ir3's widget 11 is established; the rest is the model's composition.
+//! `model = "ir3"` is a single-pipe G-brick: the pipe sits at widget 11 of the I-brick's XBridge
 //! ([`SPARE_PORT`]), its DMA and interrupts reaching the first C-brick through the XBridge's host
-//! port. `board = "v12"` with two C-bricks (its default) puts a V-brick (an XBridge and the V12 at
-//! widget 8) on the second's own XIO connector; the V-brick's connection to a C-brick is
-//! established, its having no PCI devices inferred. With one C-brick the V12 sits at widget 11 of
-//! the I-brick's XBridge, as a pipe does.
+//! port, with one or two C-bricks. `model = "v12"` puts a V-brick (an XBridge and the V12 at
+//! widget 8) on the second C-brick's own XIO connector, so it needs two (its default); the V-brick's
+//! connection to a C-brick is established, its having no PCI devices inferred.
 //!
 //! # What is approximated here
 //!
@@ -61,7 +60,7 @@ use crate::dev::xbridge::{XBridge, HEAD_E, HEAD_F, HOST_WIDGET, PCI_ROUTING};
 use crate::hptimer::TimerManager;
 use crate::ip35::node::NodeSpec;
 use crate::ip35::presence::PresenceHold;
-use crate::ip35::serial::connect_serial_ports;
+use crate::dev::serial_dev::connect_l1_board;
 use crate::ip35::{attach_ioc3, attach_usb, attach_vpro, xbridge_on};
 use crate::sn::BoardIo;
 use crate::topology::{DeviceFamily, MachineSlotKind};
@@ -205,6 +204,7 @@ pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>, onyx: bool) {
     crate::topology::pci_bus_slots(s, &format!("xio{HEAD_E}/pci0"), "I-brick XBridge head E", HEAD_E_SLOTS);
     crate::topology::pci_bus_slots(s, &format!("xio{HEAD_F}/pci0"), "I-brick XBridge head F", HEAD_F_SLOTS);
     crate::topology::loop_slots(s, &fibre_at());
+    crate::topology::open_slot(s, &format!("xio{HEAD_F}/pci0/4/ethernet"), &[crate::topology::DeviceFamily::Net], &["ethernet"]);
     if onyx {
         graphics_slots(s);
     }
@@ -248,22 +248,11 @@ fn build_baseio(
     eprintln!("iris: Fibre Channel on the I-brick, {} loop disk(s)", disks.len());
     let fibre = card.fc;
     fibre.set_heartbeat(heartbeat.clone());
-    let section = cfg.ip35_section();
-    let (ioc3, serial) = attach_ioc3(
-        timers,
-        cfg,
-        pci,
-        &IO7,
-        l1,
-        &timekeeper,
-        section.l1_port.unwrap_or(8882),
-        "machine.l1_port",
-        section.l1_log.clone(),
-    );
+    let ioc3 = attach_ioc3(timers, pci, &IO7, l1, &timekeeper);
     ioc3.set_heartbeat(heartbeat);
     let eth = ioc3.eth().expect("the IO7's IOC3 has Ethernet").clone();
     // The I-brick's keyboard and mouse are USB, not the IOC3's PS/2 ports.
-    let usb = attach_usb(pci, &ioc3, timers, !cfg.headless)?;
+    let usb = attach_usb(pci, &ioc3, timers, !cfg.embedded_headless, resolved.keyboard().is_some())?;
     let (reset_ioc3, reset_usb) = (ioc3.clone(), usb.clone());
     xbridge.set_reset_output(Arc::new(move |port| {
         if port == HEAD_F {
@@ -275,9 +264,14 @@ fn build_baseio(
     xbridge.register_locks();
     ioc3.register_locks();
     fibre.register_locks();
-    let console_index = section.console.index();
-    connect_serial_ports(cfg, cfg.machine.profile.product_name().unwrap_or_default(), &serial, console_index)?;
-    let console = cfg.ci.then(|| serial[console_index].ci.clone());
+    let section = cfg.ip35_section();
+    let console = connect_l1_board(
+        cfg,
+        cfg.machine.profile.product_name().unwrap_or_default(),
+        ["IOC3 A", "IOC3 B"],
+        (section.l1_port, section.l1_log.as_deref()),
+        [&|b| l1.set_serial_backend(b), &|b| ioc3.set_serial_backend(0, b), &|b| ioc3.set_serial_backend(1, b)],
+    )?;
     let (reset_xbridge, reset_ioc3, reset_usb, reset_clock) = (xbridge.clone(), ioc3.clone(), usb.clone(), timekeeper.clone());
     // `scsi2` and `cow2`: the Fibre Channel loop's disks.
     let monitor: Vec<Arc<dyn Device>> = vec![ioc3.ps2(), fibre.clone(), crate::pci::pci_host_commands("XBridge", &[xbridge.bus(HEAD_E), pci], None)];
@@ -304,7 +298,7 @@ fn build_baseio(
         }),
         disc_changer: None,
         scratch: None,
-        display: None,
+        displays: Vec::new(),
         status: None,
         fasttick: None,
         cpus: None,
@@ -329,12 +323,20 @@ pub(crate) const VPRO_WIDGET: u8 = 8;
 /// C-brick's.
 const V_BRICK: AttachedBrick = AttachedBrick { bay: 11, type_code: b'X' as u32, graphics_bay: None };
 
-/// Where the Onyx 3000's graphics board can go: the I-brick's port B on the first C-brick, or a
-/// free port of a graphics brick's XBridge on the second.
+/// With no slot named a V12 takes the V-brick's port and a pipe the I-brick's; the other boards need the slot named.
 fn graphics_slots(s: &mut Vec<crate::topology::MachineSlot>) {
-    crate::topology::open_slot(s, &format!("xio{PIPE_WIDGET}"), &[DeviceFamily::Gfx], &[]);
-    for widget in (8..HEAD_E).filter(|&w| w != HOST_WIDGET) {
-        crate::topology::open_slot(s, &format!("node1/xio{widget}"), &[DeviceFamily::Gfx], &[]);
+    use crate::config::GraphicsBoard::{Ir3, V12};
+    let at = format!("node1/xio{VPRO_WIDGET}");
+    crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &[]);
+    crate::topology::boards(s, &at, &[V12], None);
+    crate::topology::named_boards(s, &at, &[Ir3]);
+    let at = format!("xio{PIPE_WIDGET}");
+    crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &["graphics"]);
+    crate::topology::boards(s, &at, &[Ir3], Some(Ir3));
+    for widget in (8..HEAD_E).filter(|&w| w != HOST_WIDGET && w != VPRO_WIDGET) {
+        let at = format!("node1/xio{widget}");
+        crate::topology::open_slot(s, &at, &[DeviceFamily::Gfx], &[]);
+        crate::topology::named_boards(s, &at, &[Ir3, V12]);
     }
 }
 
@@ -351,14 +353,8 @@ pub(crate) fn graphics_port(cfg: &MachineConfig) -> Result<GraphicsPort, String>
     let (node, widget) = at.and_then(|at| at.xio_port()).unwrap_or((0, PIPE_WIDGET));
     match usize::from(node) < cfg.c_bricks() {
         true => Ok(GraphicsPort { node: node.into(), widget }),
-        false => Err(format!("graphics at node{node}: the machine has {} C-brick(s), numbered from 0", cfg.c_bricks())),
+        false => Err(format!("graphics at node{node}: the machine has {} C-brick(s), numbered from 0; the I-brick's port is `at = \"graphics\"`", cfg.c_bricks())),
     }
-}
-
-/// Where a V12 goes when none is named: a V-brick of its own on the last C-brick, when there is a
-/// second.
-pub(crate) fn default_at(cfg: &MachineConfig) -> Option<String> {
-    (cfg.graphics_board().is_vpro() && cfg.c_bricks() > 1).then(|| format!("node{}/xio{VPRO_WIDGET}", cfg.c_bricks() - 1))
 }
 
 /// The machine's one or two C-bricks. The first has the I-brick. On the Onyx 3000 the C-brick the
@@ -367,13 +363,13 @@ pub(crate) fn default_at(cfg: &MachineConfig) -> Option<String> {
 pub(crate) fn node_specs(cfg: &MachineConfig) -> Result<Vec<NodeSpec>, String> {
     let count = cfg.c_bricks();
     if cfg.machine.profile != MachineProfile::Onyx3000Ip35
-        || (cfg.headless && cfg.graphics_board() == crate::config::GraphicsBoard::None) {
+        || (cfg.embedded_headless && cfg.graphics_board().is_none()) {
         return c_bricks(cfg, count, I_BRICK, None);
     }
     let graphics = AttachedBrick { graphics_bay: Some(G_BRICK_BAY), ..I_BRICK };
     if graphics_port(cfg)?.node == 0 {
         c_bricks(cfg, count, graphics, None)
-    } else if cfg.graphics_board().is_vpro() {
+    } else if cfg.graphics_board().is_some_and(|b| b.is_vpro()) {
         c_bricks(cfg, count, I_BRICK, Some(V_BRICK))
     } else {
         c_bricks(cfg, count, I_BRICK, Some(AttachedBrick { graphics_bay: Some(G_BRICK_BAY), ..V_BRICK }))
@@ -418,7 +414,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
     let status = crate::status::MachineStatus::without_ticks(heartbeat.clone());
     status.set_scsi_wide(true);
     if cfg.machine.profile != MachineProfile::Onyx3000Ip35
-        || (cfg.headless && cfg.graphics_board() == crate::config::GraphicsBoard::None) {
+        || (cfg.embedded_headless && cfg.graphics_board().is_none()) {
         let mut io = build_baseio(cfg, l1s, &xbridge, timers, clock, heartbeat, |_| {})?;
         io.status = Some(status);
         return Ok(io);
@@ -431,9 +427,10 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
     // What a link reset of the board's port does, what a machine reset does, and the board's
     // entries in the machine's lists.
     type Hook = Arc<dyn Fn() + Send + Sync>;
-    let (link_reset, power_on, fit): (Hook, Hook, Box<dyn FnOnce(&mut BoardIo)>) = if cfg.graphics_board().is_vpro() {
+    let board = cfg.graphics_entry().ok_or("the Onyx 3000 needs a graphics board")?;
+    let (link_reset, power_on, attach_board): (Hook, Hook, Box<dyn FnOnce(&mut BoardIo)>) = if board.model.is_vpro() {
         let vpro = attach_vpro(cfg, bedrock, widget, bedrock.interrupt_sender(widget, None), &status, |vpro| Ok(bridge.attach_widget(widget, vpro)))?;
-        eprintln!("iris: {} at widget {widget} of {brick}", cfg.graphics_board().label());
+        eprintln!("iris: {} at widget {widget} of {brick}", board.label());
         // A link reset of the V12's port resets the board behind it.
         let (weak, reset) = (Arc::downgrade(&vpro), vpro.clone());
         (
@@ -444,17 +441,14 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
             }),
             Arc::new(move || reset.power_on()),
             Box::new(move |io| {
-                io.display = Some(vpro.display());
+                io.displays.push(vpro.display());
                 io.monitor.push(vpro.clone());
                 io.devices.push(vpro);
             }),
         )
     } else {
-        let (product, rm_count) = cfg
-            .graphics_board()
-            .kona()
-            .ok_or_else(|| format!("graphics.board \"{}\" is not a board of the Onyx 3000", cfg.graphics_board().as_str()))?;
-        let pipe = attach_ir3(bedrock, &bridge, cfg, KonaConfig::new(product, rm_count)?, &status, widget)?;
+        let product = board.model.kona().ok_or_else(|| format!("{} is not a board of the Onyx 3000", board.model))?;
+        let pipe = attach_ir3(bedrock, &bridge, cfg, KonaConfig::new(product, board.raster_managers.into())?, &board, &status, widget)?;
         eprintln!("iris: {} on the G-brick at widget {widget} of {brick}", product.spec().label);
         // A link reset of the pipe's port resets the widget's Crosstalk registers, not the board.
         let (weak, reset) = (Arc::downgrade(&pipe), pipe.clone());
@@ -466,7 +460,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
             }),
             Arc::new(move || reset.power_on()),
             Box::new(move |io| {
-                io.display = Some(pipe.display());
+                io.displays.push(pipe.display());
                 io.monitor.push(pipe.clone());
                 io.devices.push(pipe);
             }),
@@ -484,7 +478,7 @@ fn build_bricks(cfg: &MachineConfig, nodes: &[NodeBoard<Bedrock, Flash>], l1s: &
         bridge.register_locks();
         build_baseio(cfg, l1s, &xbridge, timers, clock, heartbeat, |_| {})?
     };
-    fit(&mut io);
+    attach_board(&mut io);
     io.status = Some(status);
     let base_reset = std::mem::replace(&mut io.reset, Box::new(|| {}));
     let own_bridge = (!on_ibrick).then_some(bridge);
@@ -506,11 +500,12 @@ fn attach_ir3(
     xbridge: &Arc<XBridge>,
     cfg: &MachineConfig,
     kona: KonaConfig,
+    board: &crate::devices::BoardConfig,
     status: &Arc<crate::status::MachineStatus>,
     widget: u8,
 ) -> Result<Arc<Kona>, String> {
     let kona = kona.with_host_widget(HOST_WIDGET)?.with_widget(widget)?.with_pool(cfg.graphics.threads, cfg.graphics.tile);
-    let flash = cfg.graphics.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
+    let flash = board.flash.as_deref().map(|p| crate::dev::kona::flash_file(Path::new(p))).transpose()?;
     // Its interrupt packets are the chip's inbound writes from that widget, to
     // the address the driver programmed.
     let pipe = Kona::new(kona, bedrock.inbound(widget), bedrock.inbound(widget), status.clone(), flash)?;

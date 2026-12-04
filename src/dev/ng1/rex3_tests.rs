@@ -451,7 +451,7 @@ mod resident_gate_tests {
     fn resident_board_loss_reaches_machine_with_the_event_queue_full() {
         with_big_stack(|| {
             let mut cfg = crate::bench_runner::bench_config([16, 0, 0, 0], &crate::cpu::parts::R4400_150);
-            cfg.headless = false;
+            cfg.set_graphics(Some(Default::default()));
             // This test must not load or overwrite a user's battery-backed state.
             cfg.nvram.clear();
             cfg.nveeprom.clear();
@@ -8124,7 +8124,7 @@ fn test_hostw_batch_paints_every_row_of_a_multirow_block() {
         "last row is blank: the batch was dropped before finishing");
 }
 
-/// The real icon-upload shape from `vdma.log`: 98 x 98 RGB24, 49 64-bit words
+/// The real icon-upload shape from a VDMA trace: 98 x 98 RGB24, 49 64-bit words
 /// per row, 4802 words in one batch.
 ///
 /// Drives the batch against the CPU's one-word-per-GO feed, which is the

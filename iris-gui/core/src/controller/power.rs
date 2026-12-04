@@ -45,7 +45,7 @@ impl AppController {
     pub fn status_bar(&self) -> session::StatusBar {
         // No serial light: the toolbar has the console, and its activity says
         // nothing the user needs.
-        self.session().status_bar(self.config(), self.is_dirty())
+        self.session().status_bar(self.config(), self.ethernet(), self.is_dirty())
     }
 
     pub(crate) fn session_apply(&mut self, action: SessionAction, fx: &mut Vec<Effect>) {
@@ -367,13 +367,13 @@ impl AppController {
         };
         // Files edited by hand can hold absolute paths; normalise them before
         // either the GUI or the emulator uses the saved config.
-        let before = machines::to_toml(&cfg).unwrap_or_default();
+        let before = cfg.to_toml(iris::config::Dump::Full).unwrap_or_default();
         let Ok(dir) = self.prefs().machine_dir(&name) else { return };
         if let Err(e) = machines::make_relative(&mut cfg, &dir) {
             fx.push(Effect::Toast(e));
             return;
         }
-        if machines::to_toml(&cfg).unwrap_or_default() != before {
+        if cfg.to_toml(iris::config::Dump::Full).unwrap_or_default() != before {
             if let Err(e) = self.prefs_mut().save_machine(&name, &mut cfg) {
                 fx.push(Effect::Toast(e));
                 return;
@@ -443,6 +443,9 @@ impl AppController {
             notes.push(t!("toast-prom-builtin"));
         }
         cfg.debug.apply_env();
+        if let Err(e) = iris::devlog::DEVLOG.start(&cfg) {
+            fx.push(Effect::Toast(e));
+        }
         cfg.jitv2.apply_env();
         // An automatic `[jitv2] threads` follows the CPU count chosen since.
         cfg.settle_jitv2_threads();

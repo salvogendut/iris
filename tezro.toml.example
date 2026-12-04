@@ -11,8 +11,6 @@ nvram = "ignore/tezro/nvram.bin"
 headless = true
 no_audio = true
 monitor_port = 18888
-serial_port_a = 18880
-serial_port_b = 18881
 
 [machine]
 profile = "tezro_ip53"
@@ -29,12 +27,26 @@ flash = "ignore/tezro/flash.bin"
 console = "l1"
 l1_port = 18882
 
-[graphics]
-board = "none"
+# No graphics board by default. A "vpro" entry with model "v12" adds one.
+# [[devices]]
+# type  = "vpro"
+# model = "v12"
 
-[network]
-# Disconnected cable. For NAT, use mode = "nat".
-mode = "off"
+# Disconnected cable. For NAT, delete this entry.
+[[devices]]
+type = "none"
+at = "ethernet"
+
+# Where each serial port is served: TCP on 127.0.0.1, in place of 8880 and up.
+[[devices]]
+type = "serial"
+at = "serial1"
+backend = "tcp:18880"
+
+[[devices]]
+type = "serial"
+at = "serial2"
+backend = "tcp:18881"
 
 [[devices]]
 type = "hdd"
@@ -45,8 +57,8 @@ overlay = true
 # write_cache = false  # default true. false stores every write before it completes, like SGI's drives (slower); true can lose ~5 s of writes in a host crash. See STORAGE.md
 
 # Optional: the ICE1724 audio controller behind the IO9's PCI bridge. It plays
-# as [audio] sets (unset no_audio for sound); [audio] channels = 2, 4, 6 or 8 is
-# how many speakers its channels fold down to.
+# as its `audio` entry at CARD/audio sets (unset no_audio for sound); channels = 2, 4, 6 or 8
+# there is how many speakers its channels fold down to.
 # [[devices]]
 # type = "ice1724"
 # at   = "xio15/pci0/2/pci0/2"

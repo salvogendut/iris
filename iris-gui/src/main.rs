@@ -597,9 +597,9 @@ impl App {
                     let started = self.app.session().started_config().cloned();
                     self.started_banks = started.as_ref().map(|c| c.banks);
                     self.started_cpu = started.as_ref().map(|c| c.cpu());
-                    self.launched_net = started.as_ref().map(|c| match c.network.mode {
+                    self.launched_net = started.as_ref().map(|c| match c.network().mode {
                         iris::config::NetMode::Pcap if !iris::build_features::PCAP => (iris::config::NetMode::Nat, None),
-                        mode => (mode, c.network.pcap_interface.clone()),
+                        mode => (mode, c.network().pcap_interface),
                     });
                     // Drop the previous run's textures so its last frame never
                     // flashes before the new run renders.
@@ -831,7 +831,7 @@ impl App {
                     self.run_app(AppAction::Session(SessionAction::Screenshot));
                     ui.close();
                 }
-                if ui.add_enabled(running, egui::Button::new(t!("menu-machine-serial-console")))
+                if ui.add_enabled(running && serial_console::console_port(&self.app.config()).is_some(), egui::Button::new(t!("menu-machine-serial-console")))
                     .tip(t!("menu-machine-serial-console-tip"))
                     .clicked()
                 {
@@ -1013,8 +1013,9 @@ impl App {
                     self.open_camera_test();
                     ui.close();
                 }
-                if ui.add_enabled(running, egui::Button::new(t!("menu-help-serial-console")))
-                    .tip(t!("menu-help-serial-console-tip", port = serial_console::console_port(&self.app.config()).to_string()))
+                let console = serial_console::console_port(&self.app.config());
+                if ui.add_enabled(running && console.is_some(), egui::Button::new(t!("menu-help-serial-console")))
+                    .tip(t!("menu-help-serial-console-tip", port = console.map_or("-".into(), |p| p.to_string())))
                     .on_disabled_hover_text(t!("menu-help-start-first-tip"))
                     .clicked()
                 {
@@ -1264,7 +1265,7 @@ impl App {
             _ => (t!("status-net"), t!("status-net-off-tip")),
         };
         // A machine with no Ethernet has no light: nothing can carry traffic.
-        let net_mode = if running { backend.as_ref().map(|(m, _)| *m) } else { Some(self.app.config().network.mode) };
+        let net_mode = if running { backend.as_ref().map(|(m, _)| *m) } else { Some(self.app.ethernet().mode) };
         let unplugged = net_mode == Some(NetMode::Off);
         // "check" diagnoses the guest IP against the NAT subnet — only meaningful
         // in NAT mode, so it's hidden in PCAP.
@@ -1424,14 +1425,14 @@ impl App {
     /// Draw the live REX3 framebuffer as an egui image, scaled to fit
     /// the available area while preserving aspect ratio.
     fn framebuffer_panel(&mut self, ui: &mut egui::Ui) {
-        if self.app.config().has_device("newport") {
+        if self.app.config().has_second_head() {
             self.framebuffer_panel_dual(ui);
             return;
         }
         self.framebuffer_panel_single(ui);
     }
 
-    /// Dual Newport heads: side-by-side viewports (head 0 captures input).
+    /// Two heads: side-by-side viewports; clicking either captures input.
     fn framebuffer_panel_dual(&mut self, ui: &mut egui::Ui) {
         let max_scale = self.fb_max_scale(ui.ctx());
         let seq0 = self.app.session().handle().frame_sink.seq();
@@ -1446,7 +1447,7 @@ impl App {
         let mut capture_clicked = false;
         ui.columns(2, |cols| {
             cols[0].vertical(|ui| {
-                ui.label(RichText::new(t!("fb-head", head = 0)).small().weak());
+                ui.label(RichText::new(t!("fb-head", head = 1)).small().weak());
                 if seq0 > 0 {
                     if Self::upload_fb_texture(ui, &self.app.session().handle().frame_sink, &mut self.fb_tex, &mut self.last_fb_seq, "rex3_fb", max_scale) {
                         self.fb_took_frame = true;
@@ -1463,7 +1464,7 @@ impl App {
                 }
             });
             cols[1].vertical(|ui| {
-                ui.label(RichText::new(t!("fb-head", head = 1)).small().weak());
+                ui.label(RichText::new(t!("fb-head", head = 2)).small().weak());
                 if seq1 > 0 {
                     if Self::upload_fb_texture(
                         ui,
@@ -1476,7 +1477,11 @@ impl App {
                         self.fb_took_frame = true;
                     }
                     if let Some(tex) = &self.fb_tex_head1 {
-                        Self::paint_fb(ui, tex, max_scale);
+                        let (response, _) = Self::paint_fb(ui, tex, max_scale);
+                        if response.clicked() {
+                            response.request_focus();
+                            capture_clicked = true;
+                        }
                     }
                 } else {
                     ui.label(RichText::new(t!("fb-head-waiting")).weak());
@@ -1771,7 +1776,7 @@ impl App {
         let banks_before = self.app.config().banks;
         let banks_set_before = self.app.config().banks_set;
         let debug_before = self.app.config().debug.clone();
-        let cfg_before = crate::machines::to_toml(&self.app.config()).unwrap_or_default();
+        let cfg_before = self.app.config().to_toml(iris::config::Dump::Full).unwrap_or_default();
         let running = self.app.session().is_running();
         let out = show_tab(
             ui,
@@ -1824,7 +1829,7 @@ impl App {
         // than discovering at exit that the disk can't be compacted.
         if out.disk_picked { self.check_chd_folder_grants(); }
         if out.net.changed { self.mark_dirty(); }
-        if crate::machines::to_toml(&self.app.config()).unwrap_or_default() != cfg_before {
+        if self.app.config().to_toml(iris::config::Dump::Full).unwrap_or_default() != cfg_before {
             self.mark_dirty();
         }
         if out.net.forwards_changed && self.app.session().handle().is_running() {
@@ -1839,9 +1844,9 @@ impl App {
         if out.net.iface_changed
             && matches!(self.launched_net.as_ref(), Some((iris::config::NetMode::Pcap, _)))
         {
-            self.app.session().handle().send(Cmd::SetPcapInterface(self.app.config().network.pcap_interface.clone()));
+            self.app.session().handle().send(Cmd::SetPcapInterface(iris_gui_core::model::hardware::ethernet(&self.app.config()).iface));
             if let Some((_, iface)) = self.launched_net.as_mut() {
-                *iface = self.app.config().network.pcap_interface.clone();
+                *iface = iris_gui_core::model::hardware::ethernet(&self.app.config()).iface;
             }
         }
         if let Some(p) = out.net.prompt {
@@ -1852,7 +1857,7 @@ impl App {
     }
 
     /// Open (or restart) the live host-camera preview using the current
-    /// `[vino]` standard and camera index. Releases any previous test first.
+    /// camera standard and index. Releases any previous test first.
     fn open_camera_test(&mut self) {
         self.camera_test_tex = None;
         self.camera_test_seq = 0;
@@ -2081,7 +2086,7 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(RichText::new(t!("help-network-serial-heading")).strong());
                     ui.label(t!("help-network-serial",
-                        serial = self.app.config().serial_ports()[1].to_string(),
+                        serial = serial_console::console_port(&self.app.config()).map_or("-".into(), |p| p.to_string()),
                         monitor = config_ui::monitor_port(&self.app.config()).to_string()));
                     ui.add_space(6.0);
                     ui.label(RichText::new(t!("help-privacy")).strong());
@@ -2111,7 +2116,7 @@ impl App {
         // gateway (there is none). NAT mode: the gateway IRIS live-adopted while
         // running, else the gateway derived from the configured subnet, else the
         // documented default. (Matches network_check_window's derivation.)
-        let pcap = self.app.config().network.mode == iris::config::NetMode::Pcap;
+        let pcap = self.app.ethernet().mode == iris::config::NetMode::Pcap;
         let gw = if pcap {
             self.app.config()
                 .network
@@ -2430,7 +2435,7 @@ impl App {
             ui.end_row();
             ui.label(t!("welcome-network"));
             // On a build without PCAP support, the runtime always uses NAT
-            // regardless of any imported `mode = "pcap"`, and the UI must never
+            // regardless of any imported `pcap` backend, and the UI must never
             // surface PCAP (`summary::network` reports NAT there).
             ui.label(match summary::network(&self.app.config(), iris::build_features::PCAP) {
                 summary::Network::Bridged(iface) => {
@@ -2655,8 +2660,8 @@ impl eframe::App for App {
                     self.pending_launcher_fit = !Self::snap_window_to_fb(
                         ui.ctx(),
                         egui::vec2(
-                            self.app.config().graphics.host_display_size().0 as f32,
-                            self.app.config().graphics.host_display_size().1 as f32,
+                            self.app.config().host_display_size().0 as f32,
+                            self.app.config().host_display_size().1 as f32,
                         ),
                         ui.available_size(),
                         self.app.prefs().vm_scale,
@@ -2875,10 +2880,8 @@ mod machine_storage_integration {
         let mut cfg = iris::config::MachineConfig::default();
         cfg.banks = iris::config::banks_from4([8, 8, 0, 0]);
         cfg.devices.clear();
-        cfg.headless = true;
+        cfg.set_graphics(None);
         cfg.monitor_port = Some(0);
-        cfg.serial_port_a = Some(0);
-        cfg.serial_port_b = Some(0);
         cfg.ci_socket = "control.sock".into();
         prefs.save_machine("alpha", &mut cfg).unwrap();
         prefs.save_machine("beta", &mut cfg).unwrap();

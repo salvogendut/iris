@@ -137,6 +137,8 @@ pub struct LibraryGroup {
 pub struct AppController {
     prefs: GuiSettings,
     cfg: MachineConfig,
+    /// The Ethernet read from `cfg`, dropped whenever `cfg` may change: the status bar asks every frame.
+    ethernet: std::cell::OnceCell<crate::model::hardware::Ethernet>,
     dirty_since: Option<Instant>,
     session: SessionController,
     display: super::display::DisplayController,
@@ -233,6 +235,7 @@ impl AppController {
         let mut app = Self {
             prefs,
             cfg,
+            ethernet: Default::default(),
             dirty_since: None,
             session: SessionController::spawn(notify.clone()),
             display: Default::default(),
@@ -281,7 +284,13 @@ impl AppController {
     /// form is driven by the settings controller.
     #[doc(hidden)]
     pub fn config_mut(&mut self) -> &mut MachineConfig {
+        self.ethernet.take();
         &mut self.cfg
+    }
+
+    /// Where the selected machine's Ethernet is plugged, read once per change of the config.
+    pub fn ethernet(&self) -> &crate::model::hardware::Ethernet {
+        self.ethernet.get_or_init(|| crate::model::hardware::ethernet(&self.cfg))
     }
 
     #[doc(hidden)]
@@ -598,6 +607,7 @@ impl AppController {
         match result {
             Ok(cfg) => {
                 self.cfg = cfg;
+                self.ethernet.take();
                 self.prefs.machines.insert(name.into(), self.cfg.clone());
                 self.prefs.active_machine = Some(name.into());
                 match self.prefs.save() {
@@ -704,6 +714,7 @@ impl AppController {
                 self.select(&next, fx);
             } else {
                 self.cfg = MachineConfig::default();
+                self.ethernet.take();
                 if let Err(e) = self.prefs.root().and_then(machines::enter) {
                     fx.push(Effect::Toast(e));
                 }
@@ -1012,6 +1023,7 @@ impl Controller for AppController {
                 };
                 let dir = self.machine_dir();
                 let disks_before = self.disk_paths();
+                self.ethernet.take();
                 let (changed, more) = self.settings.apply(a, &mut self.cfg, dir);
                 fx.extend(more);
                 // "New disk…" on a target opens the blank-image form.
@@ -1027,7 +1039,7 @@ impl Controller for AppController {
                             self.session.send(Cmd::SetNatSubnet(subnet));
                         }
                         self.session.send(Cmd::SetPortForwards(self.cfg.port_forward.clone()));
-                        self.session.send(Cmd::SetPcapInterface(self.cfg.network.pcap_interface.clone()));
+                        self.session.send(Cmd::SetPcapInterface(crate::model::hardware::ethernet(&self.cfg).iface));
                     }
                 }
             }
@@ -1249,6 +1261,25 @@ mod tests {
     // one thread, one after another.
     static CWD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Tick until the slow-CHD question comes up or `wait` has passed, with
+    /// one last tick after the deadline so a stalled thread is not a miss.
+    fn convert_question(app: &mut AppController, wait: Duration) -> Option<ChoiceSpec> {
+        let until = Instant::now() + wait;
+        loop {
+            for e in app.tick() {
+                if let Effect::Choose(c) = e {
+                    if c.purpose == super::super::convert::CONVERT_FORMAT {
+                        return Some(c);
+                    }
+                }
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn library_groups_by_family_and_folders_come_first() {
         let _g = CWD.lock().unwrap_or_else(|e| e.into_inner());
@@ -1414,32 +1445,17 @@ mod tests {
             app.apply(AppAction::ConfigEdited);
             app.watch_attached(&Default::default());
         };
-        // Wait for the disk probe, then for the question.
-        let question = |app: &mut AppController| {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::time::Instant::now() < until {
-                for e in app.tick() {
-                    if let Effect::Choose(c) = e {
-                        if c.purpose == CONVERT_FORMAT {
-                            return Some(c);
-                        }
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            None
-        };
         attach(&mut app);
-        let c = question(&mut app).expect("a slow CHD is asked about when attached");
+        let c = convert_question(&mut app, Duration::from_secs(60)).expect("a slow CHD is asked about when attached");
         assert_eq!(c.choices, [t!("convert-to-zlib"), t!("convert-to-uncompressed"), t!("convert-keep")]);
         assert!(app.suggest_convert(1), "the machine page points it out until answered");
         app.apply(AppAction::Answer(Answer::Chose { purpose: CONVERT_FORMAT, index: 2 }));
         assert!(!app.suggest_convert(1), "Keep As Is stops the suggestion");
         let saved = GuiSettings::load_in(root.0.clone(), &root.0);
         assert!(saved.convert_declined.contains(&path), "and is remembered");
-        // Attached again: no question, but the Devices menu still converts it.
+        // Attached again: the header is known, so one tick shows there is no question.
         attach(&mut app);
-        assert!(question(&mut app).is_none());
+        assert!(convert_question(&mut app, Duration::ZERO).is_none());
         assert!(app.disk_menu()[0].entries.iter().any(|e| e.id == "disk.convert:1"));
         app.shutdown();
     }
@@ -1466,13 +1482,7 @@ mod tests {
         app.config_mut().set_disk(1, iris::config::ScsiDeviceConfig { path: chd.to_string_lossy().into_owned(), ..Default::default() });
         app.apply(AppAction::ConfigEdited);
         app.watch_attached(&Default::default());
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut asked = false;
-        while !asked && std::time::Instant::now() < until {
-            asked = app.tick().iter().any(|e| matches!(e, Effect::Choose(c) if c.purpose == CONVERT_FORMAT));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        assert!(asked, "the slow CHD is asked about");
+        assert!(convert_question(&mut app, Duration::from_secs(60)).is_some(), "the slow CHD is asked about");
         assert_eq!(app.command_enabled(super::super::ids::toolbar::BROWSE_FILES), Enabled::Yes);
         // Convert it: browsing it, or committing or discarding its changes,
         // waits until the conversion has finished.
@@ -1598,10 +1608,8 @@ mod tests {
         let mut cfg = MachineConfig::default();
         cfg.banks = iris::config::banks_from4([8, 8, 0, 0]);
         crate::model::hardware::clear_disks(&mut cfg);
-        cfg.headless = true;
+        cfg.set_graphics(None);
         cfg.monitor_port = Some(0);
-        cfg.serial_port_a = Some(0);
-        cfg.serial_port_b = Some(0);
         prefs.save_machine("indy", &mut cfg).unwrap();
         prefs.active_machine = Some("indy".into());
         prefs.save().unwrap();

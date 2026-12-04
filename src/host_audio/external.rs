@@ -252,6 +252,22 @@ mod tests {
     }
 
     #[test]
+    fn embedded_output_and_hal2_input_survive_sound_port_resolution() {
+        use crate::config::MachineConfig;
+        let mut machine = MachineConfig::from_toml_str("[audio]\ninput_file = 'mic.pcm'").unwrap();
+        let host: Arc<dyn OutputFactory> = Arc::new(Refuse);
+        machine.audio.output = Some(host.clone());
+        let machine = machine.resolved().unwrap();
+        let audio = machine.audio();
+        assert_eq!(audio.input_file.as_deref(), Some(std::path::Path::new("mic.pcm")));
+        assert!(Arc::ptr_eq(audio.output.as_ref().unwrap(), &host));
+        let saved = toml::to_string(&machine.for_writing()).unwrap();
+        let reloaded = MachineConfig::from_toml_str(&saved).unwrap().audio();
+        assert_eq!(reloaded.input_file, audio.input_file);
+        assert!(reloaded.output.is_none());
+    }
+
+    #[test]
     fn refusal_never_falls_back_and_factory_is_not_serialized() {
         let config = AudioConfig {
             output: Some(Arc::new(Refuse)),

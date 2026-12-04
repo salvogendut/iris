@@ -6,6 +6,7 @@
 use super::app::AppController;
 use super::debug::{build_features, monitor_port};
 use crate::model::netplan;
+use crate::model::serial_console::console_port;
 
 /// One line of a help page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +133,7 @@ impl AppController {
                     Strong(t!("help-network-serial-heading")),
                     Text(t!(
                         "help-network-serial",
-                        serial = cfg.serial_ports()[1].to_string(),
+                        serial = console_port(cfg).map_or("-".into(), |p| p.to_string()),
                         monitor = monitor_port(cfg).to_string()
                     )),
                     Strong(t!("help-privacy")),
@@ -198,7 +199,7 @@ impl AppController {
         };
         // Where the guest mounts from: the NFS server's own address when
         // bridged; in NAT, the gateway IRIS adopted, else the subnet's.
-        let pcap = cfg.network.mode == iris::config::NetMode::Pcap;
+        let pcap = self.ethernet().mode == iris::config::NetMode::Pcap;
         let gw = if pcap {
             cfg.network.nfs_pcap_ip.map(|ip| ip.to_string()).unwrap_or_else(|| t!("help-nfs-no-server-ip"))
         } else {

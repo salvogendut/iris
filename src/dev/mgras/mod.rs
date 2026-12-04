@@ -1,8 +1,8 @@
 //! IMPACT (MGRAS) graphics for the Indigo2.
 //!
 //! One board occupies the GIO graphics slot (`0x1F000000`) and decodes a 1 MB
-//! window there. The host talks to one chip on it, the host interface,
-//! which offers:
+//! window there; `with_raster_at` can put it in the second graphics slot (`0x1F400000`).
+//! The host talks to one chip on it, the host interface, which offers:
 //!
 //! | offset            | what                                              |
 //! |-------------------|---------------------------------------------------|
@@ -25,7 +25,7 @@
 //! The model scans its framebuffer out through the colormap and DAC gamma into
 //! the same window and status bar Newport uses (`GfxDisplay`).
 //!
-//! `IRIS_MGRAS_TRACE=<file>` logs every access to the board.
+//! `--startup "mgras trace <file>"` logs every access to the board.
 
 //!
 //! Threads (clanker/mgras/DESIGN.md): the CPU thread owns the host-side
@@ -92,6 +92,8 @@ use rss::Rss;
 /// The graphics slot the board decodes.
 pub const MGRAS_SLOT_GFX_BASE: u32 = 0x1F00_0000;
 pub const MGRAS_SLOT_GFX_SIZE: u32 = 0x0040_0000;
+/// The Indigo2's second GIO graphics slot, a 2 MB window the board decodes the same 1 MB of.
+pub const MGRAS_SLOT_EXP0_BASE: u32 = 0x1F40_0000;
 /// The board's register window within the slot.
 const MAP_SIZE: u32 = 0x10_0000;
 
@@ -335,6 +337,8 @@ pub struct Mgras {
     /// The board's three GIO interrupts, as the slot wires them: FIFO,
     /// general, retrace (see [`Line`]).
     irqs: [crate::irq::IrqLine; 3],
+    /// Where the board's window starts: the graphics slot's or the second one's.
+    base: u32,
     /// Current level of the general interrupt line.
     general: AtomicBool,
     /// The FIFO interrupt's inputs, kept apart from `front` for the HQ3
@@ -597,6 +601,18 @@ impl Mgras {
         raster: crate::config::RasterUnit,
         backend: &str,
     ) -> Result<Arc<Self>, String> {
+        Self::with_raster_at(board, MGRAS_SLOT_GFX_BASE, irqs, status, raster, backend)
+    }
+
+    /// `with_raster` for a board whose window starts at `base`, `MGRAS_SLOT_GFX_BASE` or `MGRAS_SLOT_EXP0_BASE`.
+    pub fn with_raster_at(
+        board: GraphicsBoard,
+        base: u32,
+        irqs: [crate::irq::IrqLine; 3],
+        status: Arc<crate::status::MachineStatus>,
+        raster: crate::config::RasterUnit,
+        backend: &str,
+    ) -> Result<Arc<Self>, String> {
         let gpu = raster == crate::config::RasterUnit::Wgpu;
         #[cfg(not(feature = "wgpu"))]
         if gpu {
@@ -620,6 +636,7 @@ impl Mgras {
         let m = unsafe {
             addr_of_mut!((*p).kind).write(board);
             addr_of_mut!((*p).irqs).write(irqs);
+            addr_of_mut!((*p).base).write(base);
             addr_of_mut!((*p).general).write(AtomicBool::new(false));
             addr_of_mut!((*p).fifo_cfg).write(AtomicU32::new(0));
             addr_of_mut!((*p).fifo_line).write(SpinLock::new(false));
@@ -670,25 +687,11 @@ impl Mgras {
             addr_of_mut!((*p).timing_stale).write(AtomicBool::new(true));
             addr_of_mut!((*p).scan).write(Mutex::new(disp::Scan::new()));
             addr_of_mut!((*p).status).write(status);
-            addr_of_mut!((*p).trace).write(SpinLock::new(debug::MgrasTrace::new()));
+            addr_of_mut!((*p).trace).write(SpinLock::new(debug::MgrasTrace::new(["hq", "rss", "cpu"], 2)));
             a.assume_init()
         };
         let head: Arc<dyn crate::display::Head> = m.clone();
         m.head.attach(Arc::downgrade(&head));
-        if let Some(path) = std::env::var_os("IRIS_MGRAS_REC") {
-            let path = path.to_string_lossy();
-            match m.set_recording(Some(&path)) {
-                Ok(()) => eprintln!("mgras: recording to {path}"),
-                Err(e) => eprintln!("mgras: cannot record to {path}: {e}"),
-            }
-        }
-        if let Some(path) = std::env::var_os("IRIS_MGRAS_TRACE") {
-            let path = path.to_string_lossy();
-            match m.start_trace(&path, debug::TRACE_ALL) {
-                Ok(()) => eprintln!("mgras: tracing to {path}"),
-                Err(e) => eprintln!("mgras: cannot trace to {path}: {e}"),
-            }
-        }
         Ok(m)
     }
 
@@ -1418,7 +1421,7 @@ impl Mgras {
     }
 
     fn offset(&self, addr: u64) -> Option<u32> {
-        let off = addr.wrapping_sub(MGRAS_SLOT_GFX_BASE as u64);
+        let off = addr.wrapping_sub(self.base as u64);
         (off < MAP_SIZE as u64).then_some(off as u32)
     }
 

@@ -7,8 +7,8 @@ Newport is the graphics board of the Indy (IP24) and the Indigo2 XL (IP22). Its
 drawing chip is REX3. Iris models two planes of 2048 x 1024 words, an RGB plane and an auxiliary one. Video timing is VC2, the window-ID cross-map is XMAP9, the
 colour map is CMAP, and the RAMDAC is Bt445. The guest reaches the drawing engine
 through an 8 KB register window. A draw is one register write, or a run of them,
-followed by a GO. The machine can give a second head (`graphics.heads = 2`),
-which is a second `Rex3`. `graphics.resolution` forces a video mode (`1024x768`, `1280x960` or `1280x1024`) at start instead of leaving VC2 to the guest; the default is `guest`.
+followed by a GO. The machine can give a second head (a `newport` device entry at `gio0`),
+which is a second `Rex3`. A `newport` entry's `resolution` forces a video mode (`1024x768`, `1280x960` or `1280x1024`) at start instead of leaving VC2 to the guest; the default is `guest`.
 
 The board keeps the FIFO shape the README describes. Stores go into a ring, and
 one thread drains it and does the drawing. A separate thread composes the screen
@@ -224,7 +224,7 @@ The `rex` family:
 - `rex rec <file>`, `rex rec mark|off`
 
 `rex trace` and `rex rec` need a build with the `gputrace` feature, which `developer`
-turns on. A `developer` build also has `block debug` and `draw debug`.
+turns on. A `developer` build also has `draw debug`, and `log rex3` logs each draw (what `block debug` wrote to `block.log`).
 
 The device commands: `vc2 status|ramdump`, `xmap status|dump`,
 `cmap status|dump`, `bt445 status|identity`, `disp status|debug|compositor`.
@@ -234,7 +234,7 @@ The device commands: `vc2 status|ramdump`, `xmap status|dump`,
 - `rex3_tests.rs`: unit tests that start the real processor thread through
   `make_rex3`, drive it through the bus, and read the frame buffers directly.
 - `rex3_rec.rs`: a replayable recording of every bus access and DMA, with hash
-  checkpoints. `rex rec <file>` or `IRIS_REX3_REC=<file>` writes one. The ignored
+  checkpoints. `rex rec <file>` (or `--startup "rex rec <file>"`) writes one. The ignored
   test `rex3_replay_file` replays the file named by `REX3_REPLAY`, and needs
   `gputrace`. `REX3_REPLAY_ENGINE=interp|jit|gpu` picks the draw path.
 - `rex3_corpus.rs` and `testdata/`: a synthetic set of seven recordings with a
