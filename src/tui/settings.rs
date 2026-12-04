@@ -92,6 +92,7 @@ pub const SETTINGS: &[Setting] = &[
     s("jitv2.cache", "true", B, ""),
     s("jitv2.cache_dir", "\"cache\"", &[], "the user cache directory"),
     s("perf.thread_affinity", "true", B, ""),
+    s("perf.sgiemu_optimizations", "false", B, ""),
     s("perf.cpu_core", "0", &[], "automatic"),
     s("perf.rex3_core", "0", &[], "automatic"),
     s("perf.refresh_core", "0", &[], "automatic"),
