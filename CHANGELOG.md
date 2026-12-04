@@ -11,6 +11,34 @@ history; author dates can differ after rebases or cherry-picks. Historical
 feature names describe the build at the time, not flags to use today. Commit
 hashes are given where a change is easiest to understand by reading the commit.
 
+## December 2026
+
+### Front ends
+
+- `iris --tui`: `c` opens the file's other settings, every key this machine reads outside its devices and the
+  machine form: the PROM, NVRAM and Indigo2 EEPROM files, memory banks, `[rtc_offset]`, ports, logs, networking, NFS,
+  port forwards, VNC, graphics, jitv2, debug and each machine's own keys. Long forms scroll. All machines.
+
+### Graphics
+
+- IRIX 4.0.5H GL programs draw on the Indigo2 XZ: lighting, depth clears and pixel DMA work, so buttonfly, ideas,
+  atlantis, insect, bongo and arena render. GR2 (Indy and Indigo2).
+- IRIX 4.0.5H on the Indigo2 XZ: gr_osview shows its bars and `getcpos`, `getgpos` and `getcolor` answer, and
+  the GL `curve` demo draws its curves. GR2.
+- `gr2 status` and the log name the microcode the kernel loaded (IRIX 4.0.5H, 5.3 or 6.5) by its fingerprint. GR2.
+
+### Machines
+
+- IRIX 4.0.5H boots its miniroot on the Indigo2 with the new `[machine] gio_timeout_aborts = false`, which keeps
+  GIO bus timeouts from raising bus errors. Indy and Indigo2.
+- IRIX 4.0.5H gets the right year (and working NFS mounts) with `[rtc_offset] years = -30`; a guest writing an
+  out-of-range clock field no longer crashes iris. Indigo2.
+
+### Storage
+
+- SCSI: a Disconnect after a selection timeout no longer raises a second timeout interrupt; IRIX 4.0.5H reset the
+  bus and panicked on it. All machines with the WD33C93 (Indy, Indigo2).
+
 ## November 2026
 
 ### Xiri and frontend integration
