@@ -268,6 +268,8 @@ struct ChannelState {
     page_index:     u32, // byte offset within current 4 K page (bits [11:3])
     next_desc_ptr:  u32, // pointer to next group-of-four descriptors in memory
     start_desc_ptr: u32, // pointer to start of descriptor table (for interleaved rewind)
+    data_group_end: u32, // end of the last prefetched group that supplied image pages
+    field_group_end: u32, // cursor at the most recently completed field
     descriptors:    [u64; 4], // cached descriptor entries (VALID_BIT in bit 32)
     fifo_threshold: u32,
     fifo_gio_ptr:   u32, // GIO (DMA-read) FIFO pointer
@@ -293,6 +295,8 @@ impl Default for ChannelState {
             page_index:     0,
             next_desc_ptr:  0,
             start_desc_ptr: 0,
+            data_group_end: 0,
+            field_group_end: 0,
             descriptors:    [0u64; 4],
             fifo_threshold: 0,
             fifo_gio_ptr:   0,
@@ -575,6 +579,9 @@ impl Vino {
             };
             chan.descriptors[i] = (word as u64 & desc::DATA_MASK) | desc::VALID_BIT;
         }
+        if chan.descriptors[0] & (desc::JUMP_BIT | desc::STOP_BIT) == 0 {
+            chan.data_group_end = addr.wrapping_add(16);
+        }
     }
 
     /// Write next_desc_ptr, invalidate the descriptor cache, and fetch four
@@ -846,6 +853,7 @@ impl Vino {
         }
 
         let mut st = self.state.lock();
+        st.channels[ch].field_group_end = st.channels[ch].data_group_end;
         st.channels[ch].field_counter = st.channels[ch].field_counter.wrapping_add(1);
         let isr_eof    = if ch == 0 { isr::CHA_EOF } else { isr::CHB_EOF };
         let new_status = st.int_status | isr_eof;
@@ -1005,6 +1013,17 @@ impl Vino {
                 Some(src.next_field())
             };
 
+            // The input is a physical stream. When both channels select it
+            // they sample the same field, including its parity and time.
+            if a_en && b_en && (control & ctrl::CHA_SELECT_D1 != 0) == (control & ctrl::CHB_SELECT_D1 != 0) {
+                if let Some(field) = field_for(0) {
+                    self.pump_field(0, &field, &mem);
+                    self.pump_field(1, &field, &mem);
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                continue;
+            }
             if a_en {
                 match field_for(0) {
                     Some(field) => self.pump_field(0, &field, &mem),
@@ -1075,26 +1094,12 @@ impl Vino {
             reg::CH_LINE_COUNT     => chan.line_counter,
             reg::CH_PAGE_INDEX     => chan.page_index,
             reg::CH_NEXT_4_DESC    => chan.next_desc_ptr,
-            // Descriptor-table-pointer readback. The 6.5 kernel's buffer-completion
-            // check (vino.o `0x77c0`) compares this against the buffer's recorded
-            // field-boundary descriptor `*(bufentry+0x10)` = `base + FIELD_DESC_SPAN`
-            // and the EOF/parity path (`0x7640` @ 0x7710) ABORTS the capture (so the
-            // delivery fn `0x60b4` is skipped and no frame is ever handed to videod)
-            // UNLESS, on the SECOND interlaced field, `0x77c0` returns 1 — which it
-            // does only when this readback equals that boundary (or +0x10). On the
-            // FIRST field it must read the base (so `0x77c0` returns 0 and the even
-            // field doesn't abort either). `field_counter` is reset to 0 per
-            // DMA-enable in start_channel and reaches 2 at the 2nd field's interrupt.
-            // With this, vidtomem delivers a 640x480 frame on 6.5 (verified live,
-            // cont. 15). FIELD_DESC_SPAN is the kernel's field-boundary offset for the
-            // standard IndyCam capture (= rows-per-field 240 * 8); generalizing it for
-            // other geometries is follow-up. 5.3 GATE: 5.3 capture is EOF-driven /
-            // page-steps NEXT_4_DESC and uses neither this completion check nor a 2nd
-            // interlaced field, so its readback stays at the base.
+            // IRIX checks the completed field's descriptor boundary at EOF.
+            // A jump can lead to a separate table of STOP entries. Those
+            // entries supply no pixels and do not advance the image cursor.
             reg::CH_DESC_TABLE_PTR => {
-                const FIELD_DESC_SPAN: u32 = 0x780;
-                if chan.field_counter >= 2 {
-                    chan.start_desc_ptr.wrapping_add(FIELD_DESC_SPAN)
+                if chan.field_counter >= 2 && chan.field_group_end != 0 {
+                    chan.field_group_end
                 } else {
                     chan.start_desc_ptr
                 }
@@ -1718,24 +1723,29 @@ mod tests {
         assert_eq!(st.control & ctrl::CHA_DMA_EN, 0, "non-interleaved STOP disables DMA");
     }
 
-    /// CH_DESC_TABLE_PTR readback: the 6.5 kernel's buffer-completion check needs
-    /// this to equal the field-boundary descriptor (base + 0x780) on the SECOND
-    /// interlaced field (field_counter >= 2) so it doesn't abort and delivery
-    /// proceeds; on the first field it stays at the base. (reg 0x70 is the
-    /// A_DESC_TABLE_PTR slot; read_reg masks bit 2 to collapse the 64-bit pair.)
     #[test]
-    fn desc_table_ptr_advances_on_second_interlaced_field() {
-        let vino = Vino::new();
-        {
-            let mut st = vino.state.lock();
-            st.channels[0].start_desc_ptr = 0x0861_e000;
-            st.channels[0].field_counter  = 1; // first field's interrupt
+    fn completed_field_reports_the_end_of_its_image_descriptor_group() {
+        struct Table;
+        impl BusDevice for Table {
+            fn read32(&self, addr: u64) -> crate::traits::BusRead32 {
+                let value = if addr >= 0x9000 { desc::STOP_BIT as u32 } else { 0x4000 };
+                crate::traits::BusRead32::ok(value)
+            }
         }
-        assert_eq!(vino.read_reg(reg::CHA_BASE + reg::CH_DESC_TABLE_PTR), 0x0861_e000,
-            "first interlaced field reads the descriptor-table base");
-        vino.state.lock().channels[0].field_counter = 2; // second field's interrupt
-        assert_eq!(vino.read_reg(reg::CHA_BASE + reg::CH_DESC_TABLE_PTR), 0x0861_e780,
-            "second interlaced field reads base + field-boundary span (0x780)");
+        let mem: Arc<dyn BusDevice> = Arc::new(Table);
+        let vino = Vino::new();
+        let mut st = vino.state.lock();
+        for (ch, span) in [(0, 0x1e0), (1, 0xf0), (0, 0x780)] {
+            let chan = &mut st.channels[ch];
+            chan.start_desc_ptr = 0x1000;
+            Vino::descriptor_fetch(chan, 0x1000 + span - 16, &mem);
+            Vino::descriptor_fetch(chan, 0x9000, &mem);
+            chan.field_group_end = chan.data_group_end;
+            chan.field_counter = 1;
+            assert_eq!(Vino::read_channel_reg(chan, reg::CH_DESC_TABLE_PTR), 0x1000);
+            chan.field_counter = 2;
+            assert_eq!(Vino::read_channel_reg(chan, reg::CH_DESC_TABLE_PTR), 0x1000 + span);
+        }
     }
 
     /// Descriptor-pointer registers carry the kernel's bit-30 control flag: the
