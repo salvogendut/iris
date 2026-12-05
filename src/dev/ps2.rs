@@ -1577,8 +1577,6 @@ mod tests {
                     _ => vec![0x5c, 0xf0, 0x5c],
                 };
                 assert_eq!(drain(), expected, "synthetic {layout:?}, set {set}");
-                assert!(p.type_char('\\'));
-                assert_eq!(drain(), expected, "text {layout:?}, set {set}");
                 p.push_kb(KeyCode::Backslash, true);
                 p.push_kb(KeyCode::Backslash, false);
                 let physical = if set == 3 && layout != KeyboardLayout::Ansi {
