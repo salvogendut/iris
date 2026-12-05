@@ -120,6 +120,13 @@ not snapshot state. Frontends still select the PROM serial console and install
 the appropriate serial backend before construction. An Onyx 3000 can omit its
 graphics brick in this mode while retaining its C-bricks and I-brick.
 
+For synthetic US-keymap text, `Ps2Controller::push_kb_us` delivers a key with
+ANSI scancode mapping without changing the configured host keyboard shape.
+`push_kb` keeps the ISO/JIS physical-key remapping for normal host input.
+Both paths honor the guest's scancode set, scanning modes, device presence and
+redirected input sink. `type_char` uses the synthetic path too; the guest still
+needs a US character map for its ASCII conversion.
+
 Embedding frontends can obtain the newer platforms' onboard SCSI buses with
 `Workstation::frontend_scsi_bus`, or the IP35 Fibre Channel loop with
 `frontend_fibre_bus`. Attach and detach targets only while the machine is stopped

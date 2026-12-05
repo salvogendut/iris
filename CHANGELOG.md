@@ -15,6 +15,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Front ends
 
+- Synthetic US text input works with ISO and JIS host keyboard shapes, including backslash and pipe in SGI PROMs and desktops.
+
 - Embedded frontends can read CPU rates, separate network TX/RX activity and SGI panel lights, including on headless machines, alongside the native status bar.
 
 - `iris --tui`: `c` opens the file's other settings, every key this machine reads outside its devices and the
