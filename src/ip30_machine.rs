@@ -281,6 +281,7 @@ impl Identity {
 }
 
 pub struct OctaneMachine {
+    activity_status: Arc<crate::status::MachineStatus>,
     /// Where this machine has memory.
     pub memory: Arc<crate::memory_map::MemoryMap>,
     pub phys: Arc<Ip30Bus>,
@@ -725,6 +726,7 @@ impl OctaneMachine {
             eth.attach(link);
         }
         Ok(Self {
+            activity_status: status,
             memory,
             phys,
             heart,
@@ -1109,6 +1111,7 @@ impl Drop for OctaneMachine {
 }
 
 impl Workstation for OctaneMachine {
+    fn activity_status(&self) -> Option<&crate::status::MachineStatus> { Some(&self.activity_status) }
     fn start(&mut self) {
         OctaneMachine::start(self)
     }

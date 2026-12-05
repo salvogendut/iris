@@ -307,6 +307,9 @@ pub trait Workstation: Send {
     /// The kernel's clock-tick counter: its rate over wall time is the guest's
     /// Hz in the status bars.
     fn fasttick_count(&self) -> Arc<AtomicU64>;
+    /// Shared status for passive frontend telemetry, including headless use.
+    /// Poll only while this workstation and its CPUs are alive.
+    fn activity_status(&self) -> Option<&crate::status::MachineStatus> { None }
     /// Every CPU's retired-cycle counter and clock-tick counter, CPU 0 first,
     /// for the front-end's MIPS and Hz. A machine with one CPU needs no more
     /// than the default.

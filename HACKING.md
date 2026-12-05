@@ -127,6 +127,17 @@ and its machine-slot lock is held. The borrowed bus never outlives the workstati
 a target callback must not acquire its controller lock. These optional methods
 return `None` on a machine without that bus.
 
+`Workstation::activity_status` exposes the machine's shared status to embedded
+frontends, including serial-only machines. Its `telemetry()` method returns CPU
+rates, independent network activity epochs, persistent panel bits, JIT gauges
+and the last presented graphics backlog without sleeping. Network epochs count
+observations of activity, not packets. A small reader-only lock distributes
+heartbeat bits between telemetry and the native bar, preserving either sampling
+order; device writers still just set atomics. Telemetry leaves developer fetch
+counters alone. Poll while the workstation and its CPUs are alive, since rate
+sampling borrows the CPUs' counters. Disk and audio activity continue to use
+the separate `disk_activity` and `audio_frames` hooks.
+
 SCSI storage follows the same pattern one level down. `ScsiTarget` is what
 varies on a bus (a `ScsiDevice` disk or CD-ROM, a `DaynaPort`): `request`,
 the lifecycle, and optional behaviour with do-nothing defaults (a

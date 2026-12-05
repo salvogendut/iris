@@ -15,6 +15,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Front ends
 
+- Embedded frontends can read CPU rates, separate network TX/RX activity and SGI panel lights, including on headless machines, alongside the native status bar.
+
 - `iris --tui`: `c` opens the file's other settings, every key this machine reads outside its devices and the
   machine form: the PROM, NVRAM and Indigo2 EEPROM files, memory banks, `[rtc_offset]`, ports, logs, networking, NFS,
   port forwards, VNC, graphics, jitv2, debug and each machine's own keys. Long forms scroll. All machines.

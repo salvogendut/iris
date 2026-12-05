@@ -148,6 +148,30 @@ pub struct MachineStatus {
     /// The machine's display refresh thread. It is here because the status
     /// is the one thing every graphics board of a machine is given.
     refresh: Arc<crate::display::Refresh>,
+    activity: Mutex<ActivitySample>,
+    graphics_pending: AtomicUsize,
+}
+
+/// Passive frontend status. Network epochs advance when activity is observed,
+/// not once per packet; independent readers compare their own previous sample.
+/// Reading this never consumes another frontend's lights or fetch counters.
+pub struct Telemetry {
+    pub rates: Rates,
+    pub network_tx: u64,
+    pub network_rx: u64,
+    pub panel: u64,
+    pub jit_arena_fill: u8,
+    pub jit_queue_fill: u8,
+    pub jit_flushes: u32,
+    /// Last presented board's command backlog; None before a presentation.
+    pub graphics_pending: Option<usize>,
+}
+
+#[derive(Default)]
+struct ActivitySample {
+    tx: u64,
+    rx: u64,
+    bar: u64,
 }
 
 impl MachineStatus {
@@ -183,6 +207,8 @@ impl MachineStatus {
             jit: &JIT_FEEDBACK,
             sampler: Mutex::new(Sampler::default()),
             refresh: crate::display::Refresh::new(),
+            activity: Mutex::new(ActivitySample::default()),
+            graphics_pending: AtomicUsize::new(usize::MAX),
         };
         Arc::new(s)
     }
@@ -294,9 +320,38 @@ impl MachineStatus {
         self.rates()
     }
 
+    // Serialize only readers. Device writers still just set atomic bits.
+    // Preserve events for the native bar even if an embedder polls first.
+    fn collect_activity(&self, for_bar: bool) -> (u64, u64, u64) {
+        let mut sample = self.activity.lock();
+        let hb = self.heartbeat.fetch_and(Self::PERSISTENT, Ordering::Relaxed);
+        sample.tx = sample.tx.wrapping_add(u64::from(hb & hb::ENET_TX != 0));
+        sample.rx = sample.rx.wrapping_add(u64::from(hb & hb::ENET_RX != 0));
+        sample.bar |= hb & !Self::PERSISTENT;
+        let bits = sample.bar | (hb & Self::PERSISTENT);
+        if for_bar { sample.bar = 0; }
+        (bits, sample.tx, sample.rx)
+    }
+
+    /// Sample without waiting for a rate window or stealing the display's
+    /// activity. Also works when a headless machine never presents a frame.
+    pub fn telemetry(&self) -> Telemetry {
+        let (hb, network_tx, network_rx) = self.collect_activity(false);
+        let graphics = self.graphics_pending.load(Ordering::Relaxed);
+        Telemetry {
+            rates: self.rates(), network_tx, network_rx,
+            panel: hb & Self::PERSISTENT,
+            jit_arena_fill: self.jit.arena_fill.load(Ordering::Relaxed),
+            jit_queue_fill: self.jit.queue_fill.load(Ordering::Relaxed),
+            jit_flushes: self.jit.flush_events.load(Ordering::Relaxed),
+            graphics_pending: (graphics != usize::MAX).then_some(graphics),
+        }
+    }
+
     /// One frame's bar inputs. Clears the heartbeat's activity bits and the
     /// fetch counters, so call it once per presented frame.
     pub fn snapshot(&self, gfifo_pending: usize) -> BarStats {
+        self.graphics_pending.store(gfifo_pending, Ordering::Relaxed);
         #[cfg(feature = "developer")]
         let (decoded_delta, l1i_hits, l1i_fetches, uncached, count_hz) = (
             self.decoded.swap(0, Ordering::Relaxed),
@@ -309,7 +364,7 @@ impl MachineStatus {
         let (decoded_delta, l1i_hits, l1i_fetches, uncached, count_hz) = (0, 0, 0, 0, 0);
         BarStats {
             rates: self.rates(),
-            hb: self.heartbeat.fetch_and(Self::PERSISTENT, Ordering::Relaxed),
+            hb: self.collect_activity(true).0,
             scsi_wide: self.scsi_wide.load(Ordering::Relaxed),
             jit_arena_fill: self.jit.arena_fill.load(Ordering::Relaxed),
             jit_queue_fill: self.jit.queue_fill.load(Ordering::Relaxed),
@@ -941,5 +996,46 @@ mod tests {
         // The column at the cell's left edge carries no digit pixels.
         assert_eq!(column(cell0), STATUS_BAR_HEIGHT);
         assert_eq!(column(cell1), STATUS_BAR_HEIGHT / 2);
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn observers_and_the_native_bar_do_not_steal_each_others_events() {
+        let status = MachineStatus::detached();
+        let heartbeat = status.heartbeat();
+        heartbeat.fetch_or(hb::ENET_TX | hb::LED_GREEN | (1 << hb::SCSI_BASE), Ordering::Relaxed);
+        let first = status.telemetry();
+        assert_eq!((first.network_tx, first.network_rx), (1, 0));
+        assert_eq!(first.panel, hb::LED_GREEN);
+        assert_eq!(first.graphics_pending, None);
+        assert_eq!(status.telemetry().network_tx, 1);
+        let bar = status.snapshot(7);
+        assert_ne!(bar.hb & hb::ENET_TX, 0);
+        assert_ne!(bar.hb & (1 << hb::SCSI_BASE), 0);
+        assert_eq!(status.snapshot(0).hb, hb::LED_GREEN);
+        heartbeat.fetch_or(hb::ENET_RX, Ordering::Relaxed);
+        assert_ne!(status.snapshot(3).hb & hb::ENET_RX, 0);
+        let next = status.telemetry();
+        assert_eq!((next.network_tx, next.network_rx), (1, 1));
+        assert_eq!(next.graphics_pending, Some(3));
+        assert_eq!(status.telemetry().network_rx, 1);
+    }
+
+    #[test]
+    fn headless_sampling_separates_directions_and_preserves_panel_state() {
+        let status = MachineStatus::detached();
+        let heartbeat = status.heartbeat();
+        for epoch in 1..=4 {
+            heartbeat.fetch_or(hb::ENET_RX | hb::LED_RED, Ordering::Relaxed);
+            let sample = status.telemetry();
+            assert_eq!((sample.network_tx, sample.network_rx), (0, epoch));
+            assert_eq!(sample.panel, hb::LED_RED);
+        }
+        heartbeat.fetch_and(!hb::LED_RED, Ordering::Relaxed);
+        assert_eq!(status.telemetry().panel, 0);
     }
 }
