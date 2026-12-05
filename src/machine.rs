@@ -113,6 +113,7 @@ pub fn emulator_name() -> String {
 }
 
 pub struct Machine {
+    activity_status: Arc<crate::status::MachineStatus>,
     cpu: Arc<dyn crate::cpu::mips_exec::CpuDevice>,
     /// Where this machine has memory.
     memory: Arc<crate::memory_map::MemoryMap>,
@@ -903,6 +904,7 @@ impl Machine {
         crate::thread_affinity::init(perf);
 
         let machine = Self {
+            activity_status: status,
             memory,            cpu,
             board,
             mc,
@@ -1605,6 +1607,7 @@ impl Drop for Machine {
 /// The Indy and Indigo2 family as the front ends see it: each method is the
 /// inherent one of the same name.
 impl Workstation for Machine {
+    fn activity_status(&self) -> Option<&crate::status::MachineStatus> { Some(&self.activity_status) }
     fn start(&mut self) { Machine::start(self) }
     fn stop(&mut self) { Machine::stop(self) }
     fn reset(&mut self) { Machine::reset(self) }

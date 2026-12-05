@@ -682,6 +682,7 @@ impl O2Machine {
 }
 
 impl Workstation for O2Machine {
+    fn activity_status(&self) -> Option<&crate::status::MachineStatus> { Some(&self.display.status) }
     fn start(&mut self) { O2Machine::start(self) }
     fn stop(&mut self) { O2Machine::stop(self) }
     fn reset(&mut self) { O2Machine::reset(self) }

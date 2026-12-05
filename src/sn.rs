@@ -884,6 +884,7 @@ impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Machine
 }
 
 impl<C: Device + Resettable + 'static, F: Device + Resettable + 'static> Workstation for Machine<C, F> {
+    fn activity_status(&self) -> Option<&crate::status::MachineStatus> { self.io.status.as_deref() }
     fn start(&mut self) {
         self.lifecycle = GuestState::Starting;
         self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
