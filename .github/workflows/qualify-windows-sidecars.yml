@@ -1,0 +1,34 @@
+name: Qualify Windows overlay sidecars
+on:
+  push:
+    branches: [topic/windows-sidecar-parity]
+permissions:
+  contents: read
+jobs:
+  storage:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: ''
+          - name: CI features
+            args: '--features jitv2,rex-jit,gputrace'
+    name: Windows storage (${{ matrix.name }})
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      LIBCHDMAN_PREBUILT_FALLBACK: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 6668979fa48e3043b4dc3c5fab705fefaa7e5ca9
+          persist-credentials: false
+      - run: >
+          cargo test -p iris --lib ${{ matrix.args }} -- --test-threads=4
+          block_node:: cow_disk:: chd_disk:: scsi::bus:: dev::nvme::
+          overlays_round_trip_by_slot_across_buses
+          flushed_overlay_writes_survive_a_power_off_that_skips_drop
