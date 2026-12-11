@@ -91,6 +91,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Storage
 
+- On Windows, raw disk overlays can be flushed and reopened while another handle to the dirty-sector record is open.
 - SCSI: a Disconnect after a selection timeout no longer raises a second timeout interrupt; IRIX 4.0.5H reset the
   bus and panicked on it. All machines with the WD33C93 (Indy, Indigo2).
 

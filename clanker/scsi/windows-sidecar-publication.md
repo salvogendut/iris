@@ -1,23 +1,18 @@
-# Windows sidecars need write-through rename, not Unix directory fsync
+# Windows raw overlay replacement with open handles
 
-Prismatic native Windows CI reached raw disk writes, then failed with OS error 5
-from CowNode::record_new/rewrite_record. CHD disk tests passed. The new sidecar
-had already been written, synced and renamed; chd_disk::fsync_dir then used
-File::open on a directory, which Windows rejects.
+A Windows write to a raw disk overlay originally failed when IRIS tried to
+sync the containing directory. Upstream skips that directory sync on Windows.
+The fork also tried a direct `MoveFileExW` write-through rename and closed
+the background sync worker’s handle before each replacement. A second node
+can still hold its own append handle, and replacement then failed in the
+Windows recovery and snapshot tests.
 
-Keep the strict directory fsync on Unix. On Windows publish the already-synced
-sidecar with MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH), checking its result.
-Do not add COPY_ALLOWED (replacement must remain on the same filesystem), and
-reject embedded NUL before calling the UTF-16 API. Do not merely ignore all
-sidecar publication errors; guest acknowledgement depends on this record.
+Follow upstream’s `save_dirty_sidecar` and `Background::sync_pending`. Rust’s
+`std::fs::rename` can replace the record while another IRIS append handle is
+open. The read-only raw disk flush fix landed separately in
+[upstream PR #903](https://github.com/techomancer/iris/pull/903).
+See [Windows directory sync](windows-cannot-fsync-a-directory.md).
 
-Regression: cow_disk::tests::sidecar_publication_creates_replaces_and_reports_failure,
-plus Prismatic's raw disk write/flush/reopen test on its native Windows runner.
-
-A second Windows failure occurred during full flush after the first guest write
-succeeded. CowNode dropped its append handle before replacement, but Background
-still held a clone. Clear the background record too, and keep ordinary file
-syncs under Background.files so no in-flight sync retains another clone after
-set_record(None) returns. Custom Durable callbacks remain outside that mutex.
-Read-only RawNode flushes are no-ops: Windows will not FlushFileBuffers on a
-read-only handle, and such a node has no pending writes.
+Run `the_dirty_sidecar_can_be_replaced_repeatedly` on native Windows. It
+keeps the previous append handle open across replacement, then appends to
+the new record and checks which sectors survive reopening.
