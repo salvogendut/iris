@@ -267,8 +267,8 @@ pub struct NatControl {
     /// reboot. Unused in NAT mode.
     pub pending_pcap_iface: Mutex<Option<String>>,
     pub apply_pcap_iface:   AtomicBool,
-    // Explicit embedder choices survive a device stop/start, even after the
-    // running backend has consumed their one-shot notification flags.
+    // Explicit frontend choices outlive their one-shot notifications and
+    // are reapplied when a peripheral constructs its next backend.
     overrides: Mutex<NetworkOverrides>,
 }
 

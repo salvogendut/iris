@@ -290,48 +290,82 @@ mod tests {
     fn renewed_links_retain_consumed_live_settings() {
         use crate::config::{ForwardBind, ForwardProto, PortForwardConfig};
         let first = Link::open(&NetworkConfig::default()).unwrap().unwrap();
-        let next = first.renew().unwrap(); // Already prepared before the edit.
+        let next = first.renew().unwrap(); // Prepared before the edit.
         let ctl = first.nat();
         ctl.request_subnet("10.44.0.1".parse().unwrap(), "10.44.0.2".parse().unwrap(), "255.255.255.0".parse().unwrap());
         ctl.set_port_forwards(vec![PortForwardConfig { proto: ForwardProto::Tcp, host_port: 23456, guest_port: 23, bind: ForwardBind::Localhost }]);
         ctl.request_pcap_interface(Some("test-interface".into()));
-        // The previous backend has applied the notifications already.
+        // The previous backend has consumed the one-shot notifications.
         ctl.apply_subnet.store(false, Ordering::Release);
         ctl.apply_forwards.store(false, Ordering::Release);
         ctl.apply_pcap_iface.store(false, Ordering::Release);
         ctl.pending_forwards.lock().take();
+        ctl.pending_pcap_iface.lock().take();
         let config = next.nat.runtime_config(next.config.clone());
         assert_eq!(config.gateway_ip.to_string(), "10.44.0.1");
         assert_eq!(config.client_ip.to_string(), "10.44.0.2");
+        assert_eq!(config.netmask.to_string(), "255.255.255.0");
         assert_eq!(config.port_forwards.len(), 1);
         assert_eq!(config.port_forwards[0].host_port, 23456);
         assert_eq!(config.pcap_interface.as_deref(), Some("test-interface"));
         ctl.set_port_forwards(vec![]);
         ctl.request_pcap_interface(None);
+        ctl.apply_forwards.store(false, Ordering::Release);
+        ctl.apply_pcap_iface.store(false, Ordering::Release);
+        ctl.pending_forwards.lock().take();
         let config = next.nat.runtime_config(config);
         assert!(config.port_forwards.is_empty());
         assert!(config.pcap_interface.is_none());
     }
 
     #[test]
-    fn rapid_restart_releases_old_forwarding_ports_before_binding() {
-        use std::net::{Ipv4Addr, TcpListener, TcpStream};
-        use crate::config::{ForwardBind, ForwardProto, PortForwardConfig};
-        let reserve = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = reserve.local_addr().unwrap().port();
-        drop(reserve);
-        let cfg = GatewayConfig { port_forwards: vec![PortForwardConfig {
-            proto: ForwardProto::Tcp, host_port: port, guest_port: 23, bind: ForwardBind::Localhost,
-        }], ..Default::default() };
+    fn a_restart_keeps_added_forward_rules() {
+        let (_hold, port, config) = Link::forward_on_a_held_port();
+        let mut initial = config.clone();
+        initial.port_forwards.clear();
+        let link = Link::with_gateway(initial).unwrap().unwrap();
+        let ctl = link.nat();
+        let wake = link.tx_wake.clone();
         let mut session = Session::default();
-        session.attach(Link::with_gateway(cfg).unwrap().unwrap());
-        session.start("test-net-old");
-        // Restart immediately: Session must join before binding the next run.
+        session.attach(link);
+        session.start("test-live-forward-addition");
+        let listening = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        assert!(!listening(), "there is no forward before the edit");
+
+        ctl.set_port_forwards(config.port_forwards);
+        wake.notify();
+        assert!(crate::test_board::until(||
+            !ctl.apply_forwards.load(Ordering::Acquire) && listening()
+        ), "the running backend never added the forward");
+
         session.stop();
-        session.start("test-net-new");
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok());
+        session.start("test-live-forward-addition-restarted");
+        assert!(listening(), "a backend restart must keep a live forward");
         drop(session);
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        assert!(!listening(), "dropping the session must release the listener");
+    }
+
+    #[test]
+    fn a_restart_does_not_restore_removed_forward_rules() {
+        let (_hold, port, config) = Link::forward_on_a_held_port();
+        let link = Link::with_gateway(config).unwrap().unwrap();
+        let ctl = link.nat();
+        let wake = link.tx_wake.clone();
+        let mut session = Session::default();
+        session.attach(link);
+        session.start("test-live-forward-removal");
+        let listening = || std::net::TcpStream::connect(("127.0.0.1", port)).is_ok();
+        assert!(listening(), "the configured forward must listen before the edit");
+
+        ctl.set_port_forwards(Vec::new());
+        wake.notify();
+        assert!(crate::test_board::until(||
+            !ctl.apply_forwards.load(Ordering::Acquire) && !listening()
+        ), "the running backend never removed the forward");
+
+        session.stop();
+        session.start("test-live-forward-removal-restarted");
+        assert!(!listening(), "a backend restart must not restore a removed forward");
     }
 
     /// A renewed link has fresh rings and a backend that has not been built,
