@@ -1,6 +1,7 @@
 name: Rust
 
 on:
+  workflow_dispatch:
   push:
     branches: [ "main" ]
   pull_request:
@@ -34,6 +35,7 @@ env:
 jobs:
   # Every workspace crate, with the feature set the matrix gives each platform.
   test:
+    if: github.event_name != 'workflow_dispatch'
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -138,7 +140,7 @@ jobs:
   # hostgl's link against the platform's GL is covered too.
   features:
     name: Build release features (${{ matrix.os }})
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    if: ${{ github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -224,6 +226,7 @@ jobs:
   # The distribution scripts run only in nightly and release builds, so lint
   # them here where a mistake shows up on the pull request.
   dist-scripts:
+    if: github.event_name != 'workflow_dispatch'
     name: Lint scripts/dist
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -242,3 +245,34 @@ jobs:
         ! scripts/dist/version.sh appstore 20260824.1231 2>/dev/null
     - name: Release notes render
       run: scripts/dist/release-notes.sh --channel nightly --version nightly.2026.01.05 --tag nightly
+
+  windows-storage:
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default
+            args: ''
+          - name: CI features
+            args: '--features jitv2,rex-jit,gputrace'
+    name: Windows storage (${{ matrix.name }})
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      LIBCHDMAN_PREBUILT_FALLBACK: '1'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 6668979fa48e3043b4dc3c5fab705fefaa7e5ca9
+          persist-credentials: false
+      - run: >
+          cargo test -p iris --lib ${{ matrix.args }} -- --test-threads=4
+          block_node:: cow_disk:: chd_disk:: scsi::bus:: dev::nvme::
+          overlays_round_trip_by_slot_across_buses
+          flushed_overlay_writes_survive_a_power_off_that_skips_drop
