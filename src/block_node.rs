@@ -268,17 +268,18 @@ impl Background {
         if !self.pending.swap(false, Ordering::Relaxed) {
             return Ok(false);
         }
-        let (synced, durable) = {
+        let (data, record, durable) = {
             let f = self.files.lock().unwrap();
-            // Keep ordinary handles under the file lock while syncing. A
-            // record replacement must be able to close *all* handles before
-            // renaming on Windows, including an in-flight background sync.
-            let synced = f.data.as_ref().map_or(Ok(()), |f| f.sync_all())
-                .and(f.record.as_ref().map_or(Ok(()), |f| f.sync_all()));
-            (synced, f.durable.clone())
+            (
+                f.data.as_ref().and_then(|f| f.try_clone().ok()),
+                f.record.as_ref().and_then(|f| f.try_clone().ok()),
+                f.durable.clone(),
+            )
         };
-        // A custom backend may take its own locks: never hold files here.
-        let synced = synced.and(durable.map_or(Ok(()), |d| d.sync_data()));
+        let synced = data
+            .map_or(Ok(()), |f| f.sync_all())
+            .and(record.map_or(Ok(()), |f| f.sync_all()))
+            .and(durable.map_or(Ok(()), |d| d.sync_data()));
         if synced.is_err() {
             self.pending.store(true, Ordering::Relaxed);
         }
@@ -741,7 +742,6 @@ impl CowNode {
         // new sector starts with a full rewrite rather than an append onto a
         // file that may end in a torn entry.
         self.record = None;
-        self.bg.set_record(None); // also waits for any background file sync
         let path = self.sidecar_path();
         crate::cow_disk::save_dirty_sidecar(&path, &self.dirty)?;
         let record = OpenOptions::new().append(true).open(&path)?;

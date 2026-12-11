@@ -217,7 +217,7 @@ WD33C93A, SCSI targets (disk, CD-ROM, DaynaPort) and guest SCSI drivers.
 | Note | Kind | Title |
 |---|---|---|
 | [a-write-cdb-must-outlive-its-data-request.md](scsi/a-write-cdb-must-outlive-its-data-request.md) | rule | A write CDB must outlive the chip's request for its data |
-| [windows-sidecar-publication.md](scsi/windows-sidecar-publication.md) | rule | Native Windows raw overlay records use write-through rename instead of directory fsync |
+| [windows-sidecar-publication.md](scsi/windows-sidecar-publication.md) | history | Why the fork adopted upstream raw overlay replacement on Windows |
 | [hashless-chd-cow.md](scsi/hashless-chd-cow.md) | rule | Hashless CHDs need a sparse overlay instead of a MAME child |
 | [daynaport-target-gotchas.md](scsi/daynaport-target-gotchas.md) | rule | DaynaPort target: the three things that bite |
 | [isp2200-linux-logs-in-through-ring-mailbox-entries.md](scsi/isp2200-linux-logs-in-through-ring-mailbox-entries.md) | rule | Linux qla2xxx logs in to ISP2200 loop ports with 0x0074 and with type 0x39 mailbox entries in the request ring; both must be answered or no FC disk appears |

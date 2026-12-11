@@ -212,43 +212,9 @@ pub(crate) fn save_dirty_sidecar(path: &Path, dirty: &HashSet<u64>) -> io::Resul
         f.write_all(&bytes).map_err(ctx("writing", &tmp))?;
         f.sync_all().map_err(ctx("syncing", &tmp))?;
     }
-    #[cfg(not(windows))]
-    {
-        std::fs::rename(&tmp, path).map_err(ctx("replacing", path))?;
-        // The rename is not on the host's disk until its directory is.
-        crate::chd_disk::fsync_dir(path.parent()).map_err(ctx("syncing the directory of", path))
-    }
-    #[cfg(windows)]
-    {
-        // Windows cannot open/fsync a directory as a normal File. Request
-        // write-through publication after flushing the sidecar's contents.
-        replace_sidecar_windows(&tmp, path).map_err(ctx("replacing", path))
-    }
-}
-
-#[cfg(windows)]
-fn replace_sidecar_windows(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    fn wide(path: &Path) -> io::Result<Vec<u16>> {
-        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
-        if value.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in sidecar path"));
-        }
-        value.push(0);
-        Ok(value)
-    }
-    let from = wide(from)?;
-    let to = wide(to)?;
-    // SAFETY: both buffers are NUL-terminated and remain alive for the call.
-    // No COPY_ALLOWED: the sidecar replacement must stay on one filesystem.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    std::fs::rename(&tmp, path).map_err(ctx("replacing", path))?;
+    // The rename is not on the host's disk until its directory is.
+    crate::chd_disk::fsync_dir(path.parent()).map_err(ctx("syncing the directory of", path))
 }
 
 /// A held lock on an overlay. The lock goes with the last clone, or with the
@@ -331,12 +297,6 @@ mod tests {
         std::fs::write(blocked.join("keep"), b"untouched").unwrap();
         assert!(save_dirty_sidecar(&blocked, &HashSet::from([2])).is_err());
         assert_eq!(std::fs::read(blocked.join("keep")).unwrap(), b"untouched");
-        #[cfg(windows)]
-        {
-            let malformed = dir.join("disk.overlay.dirty\0ignored");
-            assert_eq!(replace_sidecar_windows(&path, &malformed).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-            assert!(path.exists());
-        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

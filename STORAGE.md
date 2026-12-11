@@ -185,10 +185,10 @@ Protects disk images from corruption during development and testing. The base
 `.overlay.dirty` record beside it of which sectors the overlay holds. Delete
 both to reset to the clean base.
 
-Sidecar replacement flushes the new file before publishing it. Unix then
-flushes the containing directory; native Windows uses a write-through rename,
-so creating or compacting a raw overlay does not require opening a directory
-as a regular file. Publication errors are reported to the caller.
+IRIS flushes the temporary sidecar and renames it over the old record. An
+existing append handle can stay open during replacement. On Unix, IRIS also
+syncs the containing directory. On Windows, it skips the directory sync.
+Errors writing, syncing or replacing the sidecar reach the caller.
 
 The record grows as each write lands, so ending iris any way at all (Ctrl-C,
 `kill`, `kill -9`, a crash of iris itself) keeps every write the guest had
