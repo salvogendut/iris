@@ -333,9 +333,10 @@ avoid advancing into descriptors the guest has not prepared.
   live audio. A missing frame produces silence. Mono takes the left channel,
   stereo takes both and quad fills the two additional channels with zeros.
   With no input configured, all channels receive silence.
-- AES TX drains DMA into an internal queue capped at 96,000 words, discarding
-  the oldest on overflow when RX is idle; AES RX writes that loopback data
-  (or silence) to DMA. This is not host digital audio I/O.
+- AES TX drains DMA into an internal queue; AES RX writes that loopback data
+  (or silence) to DMA. The queue holds at most 96,000 words and drops the
+  oldest words when full, so TX with RX stopped cannot grow host memory
+  indefinitely. This is not host digital audio I/O.
 
 ### Remaining fidelity and validation
 

@@ -271,8 +271,7 @@ struct AesRxState {
     loopback: std::collections::VecDeque<u32>,
 }
 
-// Keep about one second of 48 kHz stereo loopback at most. TX can run while
-// RX is stopped (including during PROM diagnostics); it must not grow forever.
+// About one second of 48 kHz stereo. TX may run while RX is stopped.
 const AES_LOOPBACK_WORDS: usize = 96_000;
 
 impl AesRxState {
@@ -1539,11 +1538,9 @@ mod loopback_tests {
 
     #[test]
     fn idle_receiver_drops_oldest_samples_instead_of_growing_forever() {
-        let mut state = AesRxState {
-            loopback: std::collections::VecDeque::new(),
-        };
-        for value in 0..AES_LOOPBACK_WORDS + 10 {
-            state.push_loopback(value as u32);
+        let mut state = AesRxState { loopback: std::collections::VecDeque::new() };
+        for sample in 0..AES_LOOPBACK_WORDS + 10 {
+            state.push_loopback(sample as u32);
         }
         assert_eq!(state.loopback.len(), AES_LOOPBACK_WORDS);
         assert_eq!(state.loopback.pop_front(), Some(10));
