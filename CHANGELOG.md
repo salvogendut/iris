@@ -13,6 +13,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ## December 2026
 
+### Video capture
+
+- On the Indy, camera detection follows the digital input connection. IRIX capture clients can share one IndyCam field and record at multiple frame sizes.
+
 ### Audio
 
 - HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
@@ -49,6 +53,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- On 24-bit Newport, accelerated NetBSD Xorg fills and masked copies now draw the requested colors. Indy and Indigo2.
 - IRIX 4.0.5H GL programs draw on the Indigo2 XZ: lighting, depth clears and pixel DMA work, so buttonfly, ideas,
   atlantis, insect, bongo and arena render. GR2 (Indy and Indigo2).
 - IRIX 4.0.5H on the Indigo2 XZ: gr_osview shows its bars and `getcpos`, `getgpos` and `getcolor` answer, and

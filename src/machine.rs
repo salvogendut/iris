@@ -659,9 +659,8 @@ impl Machine {
         // Connect HPC3 to System Memory (via Physical)
         hpc3.set_phys(phys.clone());
 
-        // Connect VINO to System Memory and install a video source.
-        // DMA starts with the other peripherals, not during construction.
-        // Source and broadcast standard come from the camera entry at video.
+        // Connect VINO to System Memory, install the configured video source.
+        // Source kind + broadcast standard come from the `camera` entry at `video`.
         board.vino.set_phys(phys.clone());
         if let Some(mgras) = &board.mgras { mgras.set_phys(phys.clone()); }
         if let Some(mgras) = &board.mgras_head1 { mgras.set_phys(phys.clone()); }
@@ -981,7 +980,7 @@ impl Machine {
         }
         // Start peripherals
         self.timer_manager.clock().start();
-        if self.board.vino.has_source() { self.board.vino.start(); }
+        self.board.vino.start_if_camera_attached();
         self.mc.start();
         self.hpc3.start();
         // Program VC2 before the refresh thread runs so the first frame has size.
@@ -1412,12 +1411,7 @@ impl Machine {
             return;
         }
         self.timer_manager.clock().start();
-        // VINO's DMA pump is torn down by `stop()` like every other peripheral,
-        // so it must be restarted here too — otherwise a `with_paused` window
-        // (scratch-volume I/O, iris-ci put/get) permanently kills in-flight
-        // Video-In capture and the guest's VL client blocks forever. Mirrors
-        // the gate in `Machine::start`.
-        if self.board.vino.has_source() { self.board.vino.start(); }
+        self.board.vino.start_if_camera_attached();
         self.mc.start();
         self.hpc3.start();
         // A board whose resident raster has faulted panics in `start`; a failed save restarts too.

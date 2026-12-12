@@ -3,9 +3,9 @@
 VINO owns a source whose CdmcAdjustedSource owns a Vino clone; physical memory
 also points back to mapped VINO. Stopping DMA alone does not release the camera.
 Machine Drop must call shutdown to take both sources and sys_mem, dropping sources
-outside their locks. DmaWake must latch a pending notification under its mutex:
-an immediate stop can notify before the DMA worker waits, otherwise losing the
-wakeup and hanging join. The same race affects guest DMA enable writes. `vino status` must call source
+outside their locks. The DMA worker rechecks the DMA-enable and running flags
+under the wake mutex before waiting. A notifier takes that mutex before it
+wakes the worker. `vino status` must call source
 status outside VINO state/source locks: CdmcAdjustedSource reads CDMC registers
 and re-enters the VINO state lock. Desktop monitor testing reproduced this deadlock. Linux capture retries must observe running=false and V4L2
 stream dequeue must have a timeout, or camera Drop can block the worker indefinitely.
