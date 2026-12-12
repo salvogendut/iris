@@ -699,7 +699,7 @@ fn read_plane<M: Mode>(fb: &Framebuffers, m: &M, addr: u32) -> u32 {
 /// COLORVRAM fast clears bypass RB2's normal write formatter; WRMASK is also
 /// already in physical-plane order. Register storage/readback stays unchanged.
 #[inline(always)]
-pub fn rgb24_planes_to_bgr(v: u32) -> u32 {
+fn rgb24_planes_to_bgr(v: u32) -> u32 {
     #[inline(always)]
     fn component(mut v: u32) -> u32 {
         v &= 0x249249;

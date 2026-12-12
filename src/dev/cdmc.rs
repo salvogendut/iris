@@ -167,11 +167,17 @@ impl Cdmc {
     // ── I2C interface ─────────────────────────────────────────────────────
 
     pub fn i2c_write(&self, data: u8) {
+        self.write_bus_byte(data, false);
+    }
+
+    pub(super) fn write_bus_byte(&self, data: u8, held: bool) {
         let mut st = self.state.lock();
-        // Resolve an ambiguous previous byte from the direction of the next
-        // transfer. A repeated write address is followed by a subaddress.
+        // A held multi-byte write can contain either address as payload. In
+        // the legacy byte-at-a-time protocol, a repeated write address
+        // selects a new subaddress. A following read identifies a repeated
+        // read address, and STOP commits a pending payload.
         if let I2cState::DataOrRestart(previous) = st.i2c_state {
-            if previous == st.i2c_write_addr {
+            if previous == st.i2c_write_addr && !held {
                 st.i2c_state = I2cState::SubaddrWrite;
             } else {
                 Self::write_data(&mut st, previous);
