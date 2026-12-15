@@ -63,6 +63,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Graphics
 
+- Double-buffered Newport programs no longer flash a partially drawn frame when a page flip overlaps the display copy.
 - On 24-bit Newport, accelerated NetBSD Xorg fills and masked copies now draw the requested colors. Indy and Indigo2.
 - IRIX 4.0.5H GL programs draw on the Indigo2 XZ: lighting, depth clears and pixel DMA work, so buttonfly, ideas,
   atlantis, insect, bongo and arena render. GR2 (Indy and Indigo2).
