@@ -65,7 +65,7 @@ emulation will be noticeably slow.
 | `hostgl` | Host OpenGL for IRIX programs (implies `hostcall`); IRIX's replacement libGL replays its GL calls on the host GPU. macOS (CGL) and Linux (EGL; needs libGL to build, libEGL and Mesa's EGL/DRI drivers at run time; see CHANGELOG) — builds elsewhere but registers no backend |
 | `premiere` | `iris/lightning` + `iris/idle-pause` for maximum in-process speed |
 | `perfetto` | Perfetto trace recording; the Debug tab gains Start/Stop for a `.pftrace` (see `docs/perfetto.md`) |
-| `wgpu` | Experimental GPU-authoritative raster backends in the embedded core. Newport requires explicit `newport_mode = "readback"` because iris-gui has no same-device direct presenter yet |
+| `wgpu` | Experimental GPU-authoritative raster backends in the embedded core. Newport, IMPACT and VPro with `raster = "wgpu"` require explicit `gpu_present = "readback"` because iris-gui has no same-device direct presenter yet |
 | `bundled` | Distributed build: hides source-checkout tools such as premiere preparation. Machine TOML storage is shared by source, Release, and App Store builds. Set by the Release workflow |
 
 DaynaPort, Ultra64, IP28/R10000, and the graphics board models are built in.
@@ -95,8 +95,9 @@ cargo build -p iris-gui --release --features iris/jitv2
 Packaging iris-gui for a distribution, without network access: see
 [Offline and distribution builds](FEATURES.md#offline-and-distribution-builds).
 
-To exercise resident Newport through iris-gui, build with `--features wgpu`
-and set `[graphics] raster = "wgpu"` plus `newport_mode = "readback"` in the
+To exercise a GPU raster (Newport, IMPACT or VPro) through iris-gui, build
+with `--features wgpu` and set `[graphics] raster = "wgpu"` plus
+`gpu_present = "readback"` in the
 machine TOML. Both the default CPU capture renderer and `IRIS_GUI_GL=1` path
 accept the synchronized compatibility frames. The default resident direct mode
 remains available only in the standalone `iris` frontend.
@@ -459,7 +460,10 @@ Settings pages have no subtitles; a field's help is its tooltip. Memory is
 one amount on the Machine page, offering only what the machine can hold (the
 banks are under Advanced), and the machine types are grouped as Workstations
 and Servers. **New Machine** is a wizard: the machine type, name and
-hardware, disks, then a summary before Create.
+hardware, disks, then a summary before Create. A hard disk named inside the
+new machine's folder (`disks/scsi1.raw` unless changed) is made as a blank
+4 GB raw image when the machine is created; a `.chd` name, or a disk elsewhere,
+must already exist (make a blank CHD from Settings → Disks).
 
 It also has a **disk browser**: the Browse Files button next to a disk on the
 summary page, Browse Files in the toolbar, the library row's right-click menu,

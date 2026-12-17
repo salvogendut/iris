@@ -350,7 +350,7 @@ wgpu = { version = "30", optional = true }
 # The wgpu feature's host-memory buffers (src/wgpu/host.rs): Vulkan memory
 # chosen by type, which wgpu itself does not offer. The version wgpu-hal uses.
 ash = { version = "0.38", optional = true }
-libchdman-rs = { version = "0.289.2", features = ["prebuilt"] }
+libchdman-rs = { version = "0.289.3", features = ["prebuilt"] }
 pcap = { version = "2", optional = true }
 iris-hostcall = { path = "iris-hostcall", optional = true }
 iris-hostgl = { path = "iris-hostgl", optional = true }

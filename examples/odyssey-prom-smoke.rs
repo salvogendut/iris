@@ -4,6 +4,7 @@
 //! command monitor and checks hinv for CPU model, clock, count and cache size.
 use iris::config::{GraphicsBoard, MachineConfig, MachineProfile, NetMode};
 use iris::dev::serial_host::CiSerialBackend;
+use iris::devices::BoardConfig;
 use iris::hostinput::HostInput;
 use iris::ip30_machine::OctaneMachine;
 use iris::traits::Device;
@@ -46,9 +47,9 @@ fn run() -> Result<(), String> {
         .map_err(|_| "invalid CPU count")?.unwrap_or(1));
     println!("{} x {}: Count {} Hz", cfg.machine.cpus(), part.label(), part.count_hz());
     cfg.banks = [128, 0, 0, 0, 0, 0, 0, 0];
-    cfg.graphics.board = Some(board);
-    cfg.scsi.clear();
-    cfg.network.mode = NetMode::Off;
+    cfg.devices.clear();
+    cfg.set_net(NetMode::Off, None);
+    cfg.set_graphics(Some(BoardConfig::new(board)));
     cfg.prom.clear(); // Bundled IP30 PROM.
     cfg.nvram = dir.join("nvram.bin").to_string_lossy().into_owned();
     cfg.octane.flash = Some(dir.join("flash.bin").to_string_lossy().into_owned());
@@ -92,7 +93,15 @@ fn run() -> Result<(), String> {
             } else if let Some(at) = inventory {
                 let reply = String::from_utf8_lossy(&transcript[at..]);
                 if reply.contains(">> ") {
-                    let cache_mb = part.l2_kb / 1024;
+                    // The IP30 PROM reports the 1 MiB cache as 1024 Kbytes.
+                    let cache_kb = format!("{} Kbytes", part.l2_kb);
+                    let cache_mb = format!("{} Mbytes", part.l2_kb / 1024);
+                    let cache_matches = reply.lines().any(|line| {
+                        line.trim().strip_prefix("Secondary cache size:").is_some_and(|size| {
+                            size.trim() == cache_kb
+                                || (part.l2_kb % 1024 == 0 && size.trim() == cache_mb)
+                        })
+                    });
                     let expected_cpu = format!("{} Mhz R{},", part.mhz, part.family as u32);
                     // PROM hinv prints the cache on its own line; it does
                     // not use IRIX's combined processor/cache inventory line.
@@ -102,8 +111,7 @@ fn run() -> Result<(), String> {
                                 && value.trim().starts_with(&expected_cpu)
                         })
                     }).count();
-                    inventory_complete = processors == cfg.machine.cpus() as usize
-                        && reply.contains(&format!("Secondary cache size: {cache_mb} Mbytes"));
+                    inventory_complete = processors == cfg.machine.cpus() as usize && cache_matches;
                     break;
                 }
             }
