@@ -157,6 +157,7 @@ Non-graphics devices: MC/MEMCFG and RAM banks, HPC3, VDMA, EEPROMs and NVRAM, PS
 | [ip28-sysclk-divisor-is-four.md](devices/ip28-sysclk-divisor-is-four.md) | rule | IP28 Config.EC is 7 (SysClk = CPU/4) and the MC counts at that clock; EC 0 made the PROM's CTRLD 0x2F9B and IRIX warned of an old PROM every boot; healthy `mc regs` CTRLD history |
 | [hpc3-arming-wakes-the-dma-peripheral.md](devices/hpc3-arming-wakes-the-dma-peripheral.md) | rule | HPC3 arming wakes the DMA peripheral; device threads do not poll for it |
 | [hpc3-rx-channel-refused-while-active.md](devices/hpc3-rx-channel-refused-while-active.md) | history | A receive channel that refuses while reporting itself active |
+| [seeq-tx-must-not-outrun-the-cpu.md](devices/seeq-tx-must-not-outrun-the-cpu.md) | rule | A SEEQ transmit frame waits for the CPU to run `TX_GAP_CYCLES`: IRIX 5.3 hangs in its TX restart walk if a packet it just queued is sent before it reads ACTIVE |
 | [indigo2-eeprom-byte-lane-gap.md](devices/indigo2-eeprom-byte-lane-gap.md) | rule | Indigo2 motherboard EEPROM: PROM writes via byte access, HPC3 only handled 32-bit |
 | [ip28-512mb-banks.md](devices/ip28-512mb-banks.md) | howto | IP28 512 MB banks |
 | [ip28-prom-bank-layouts.md](devices/ip28-prom-bank-layouts.md) | measure | IP28 PROM failures with single 32/128 MB banks and validated alternative layouts |
@@ -178,6 +179,8 @@ Non-graphics devices: MC/MEMCFG and RAM banks, HPC3, VDMA, EEPROMs and NVRAM, PS
 | [ip32-o2-bringup-log.md](devices/ip32-o2-bringup-log.md) | history | The O2 (IP32) bring-up log: PROM, POST, CRIME/MACE/GBE, SCSI, PCI, the OSes |
 | [ip32-headless-irix-panics.md](devices/ip32-headless-irix-panics.md) | rule | O2 TLBMISS at 0xff800000 in early boot was `crmFifoWait` timing out on our host-thread RE; status polls now wait for the engine (fixed) |
 | [o2-prom-does-not-wait-for-its-mte-clear.md](devices/o2-prom-does-not-wait-for-its-mte-clear.md) | rule | O2 PROM 4.18 clears low memory with the MTE and reads RE status once without waiting; a late engine thread wiped its cookie (`SL-9600-8E>`) or its POST code. A status read now answers busy until every queued transfer is done. Issue #301's 1-in-70 serial loader was this: 0 of 400 stressed boots since. `IRIS_IP32_RE_LAG_US` opens the window on demand |
+| [spaceball-5000-flx-on-a-usb-adapter.md](devices/spaceball-5000-flx-on-a-usb-adapter.md) | rule | Spaceball 5000 FLX under IRIX: real device via `hostserial` (init sequence, CTS=RTS/RI=DTR, FTDI modem lag, dropouts: the device resets itself with no IRIX involved, `tools/spaceball-check.py`) and the emulated one with `tools/fake-spacenavd.py` (confidence test ignores events that leave Tx unchanged, shows Rz as RX; no stalls at line rate); from USB: Tx dither and held repeat, spacenavd forwards one device and never sends the return to centre, SpacePilot button order |
+| [ioc4-uart-clock-follows-the-pic-bus-speed.md](devices/ioc4-uart-clock-follows-the-pic-bus-speed.md) | rule | Tezro: IRIX picks the IOC4 UART clock from the PIC's reported bus speed (33 MHz → 33.33 MHz), not register 0x24; a 66.67 MHz model doubled every IRIX-set rate on ttyd3/ttyd4 |
 | [ip30-octane-bringup.md](devices/ip30-octane-bringup.md) | rule | What the Octane's PROM insists on (memory sizing, the Bridge status bit, empty slots, IOC3 bits, the one-wire parts' formats, its device tree) and what booting it through to IRIX added (cached flash lines, low-memory JIT counters, the ISP stall, HQ4 before a context switch) |
 | [ip30-memory-past-4gb-takes-a-16gb-window.md](devices/ip30-memory-past-4gb-takes-a-16gb-window.md) | design | Octane past 4 GB: 16 GB window, 256 MB per bitmap bit, per-machine shift |
 | [ip30-module-name-must-match-active-cpus.md](devices/ip30-module-name-must-match-active-cpus.md) | rule | Octane: the module record must say PM10 for one CPU and PM20 for two, or the PROM fails its NIC diagnostic |
@@ -420,6 +423,7 @@ Host GL pass-through for guest GL programs (`iris-hostgl`).
 |---|---|---|
 | [host-calls-hold-the-cpu-thread.md](hostgl/host-calls-hold-the-cpu-thread.md) | rule | Host calls hold the CPU thread: long work goes to the GL thread |
 | [linux-egl-and-mesa.md](hostgl/linux-egl-and-mesa.md) | rule | Host GL on Linux: EGL, glvnd and Mesa |
+| [host-services-for-every-machine.md](hostgl/host-services-for-every-machine.md) | rule | Host-call services are registered for every machine in `workstation::build_machine`, not only in `Machine::new` |
 
 ## gui/
 
@@ -636,7 +640,7 @@ Toolchain, dependency upgrades, platform build issues.
 |---|---|---|
 | [chd-disks-need-features-chd-at-build-time.md](build/chd-disks-need-features-chd-at-build-time.md) | history | CHD disk images require `--features chd` at build time |
 | [libchdman-offline-needs-force-source.md](build/libchdman-offline-needs-force-source.md) | rule | libchdman-rs builds offline only with LIBCHDMAN_FORCE_SOURCE |
-| [dependency-upgrade-gotchas.md](build/dependency-upgrade-gotchas.md) | howto | Dependency upgrade gotchas (2026-08 sweep) |
+| [dependency-upgrade-gotchas.md](build/dependency-upgrade-gotchas.md) | howto | Dependency upgrade gotchas (2026-08 sweep); Cargo.lock is tracked since 2026-12-17, update it on purpose |
 | [windows-0.34-binds-waitonaddress-to-vertdll.md](build/windows-0.34-binds-waitonaddress-to-vertdll.md) | rule | windows 0.34's import library binds WaitOnAddress to vertdll.dll; keep it out of the Windows tree |
 | [mmap-rs-fixed-address-aliasing.md](build/mmap-rs-fixed-address-aliasing.md) | design | Host memory aliasing: what mmap-rs actually supports (and where it doesn't) |
 
@@ -650,7 +654,8 @@ Plans, task briefs and reviews written for agents. Each states its own status; m
 | [wgpu-ui.md](plans/wgpu-ui.md) | plan | The iris window on wgpu: a presenter in `src/wgpu`, the board's device shared, VPro frames presented with no readback, then Newport's compositor in WGSL |
 | [cow-chd-sync-plan.md](plans/cow-chd-sync-plan.md) | plan | Plan: copy-on-write protection + "Syncing CHD file…" apply-on-shutdown |
 | [serial-peripherals.md](plans/serial-peripherals.md) | plan | Peripherals on guest serial ports: host serial passthrough, MIDI (Linux rawmidi bridge, rustysynth), Spaceball (hidraw) and Wacom (libinput) emulated from USB devices or passed through raw; interim `[midi]`/`[wacom]`/`[spaceball]` config; UART line-state plumbing and the SCC/16550 clock bugs found on the way; `[[devices]]` serial family after #871/#872 |
-| [GPUTodo.md](plans/GPUTodo.md) | plan | REX3 proper GPU mode: merged gated foundation, unmerged M2-M10 candidate stack and planned upstream PRs, with presenter/CI coordination |
+| [GPUTodo.md](plans/GPUTodo.md) | plan | REX3 proper GPU mode: M0-M16 merged (#569, #750, #757, #758, #767); implementation record, backend matrix, validation gates, IMPACT/VPro/GR2 milestones M11-M16 |
+| [gpu-hardening.md](plans/gpu-hardening.md) | plan | GPU raster after M16: per-board state (Newport, IMPACT, VPro, GR2, O2, KONA), one contract for the three GPU boards, backend gate, GPU tests in CI, iris-gui direct presenter, adapter/OS matrix, defaults |
 | [gui-benchmark-plan.md](plans/gui-benchmark-plan.md) | plan | Benchmark in iris-gui |
 | [kona-tile-handoff-race.md](plans/kona-tile-handoff-race.md) | open | KONA tile scheduler strands a job when a tile changes hands (tail store `Release` / load `Acquire` in a store-then-load hand-over): `a_tiled_run_is_bit_exact_with_the_inline_one` hangs on Apple silicon and is ignored; stuck-state dump, cause, candidate two-line `SeqCst` fix with measurements |
 | [iris-newgui-plan.md](plans/iris-newgui-plan.md) | plan | Working brief for the new iris-gui: a shared MVC core (`iris-gui/core`: model + controllers, Action/Effect) with egui rewired onto it and native shells on top, AppKit first; where the branches stand, decisions D1-D20, VMware Workstation layout, settings as data from the core hardware tables, status-bar lights and the core disk/audio counters behind them, macOS menu bar, the 2026-11-21 community feedback, the disk browser on the rusty-backup crates (EFS, XFS, ext; import, export, edit; read-only rules; no provisioning), phases, open questions |

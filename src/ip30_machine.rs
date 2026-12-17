@@ -327,6 +327,10 @@ pub struct OctaneMachine {
     disks: Vec<crate::snapshot::DiskRef>,
     /// The last snapshot loaded, for `parent` and `rollback`.
     restored: crate::snapshot::Restored,
+    /// The graphics boards' terminal GPU faults (`crate::gpu_fault`), for
+    /// the fatal controller; the first one latched stops the machine for good.
+    fatal_rx: Option<std::sync::mpsc::Receiver<crate::traits::MachineFatal>>,
+    fatal_fault: Option<crate::traits::MachineFatal>,
 }
 
 impl OctaneMachine {
@@ -369,6 +373,7 @@ impl OctaneMachine {
         let xbow_revision = if octane2 { XBOW_REVISION_OCTANE2 } else { XBOW_REVISION };
         let (event_tx, event_rx) = crate::traits::MachineEvents::channel(4);
         let events = event_tx.clone();
+        let (fatal_tx, fatal_rx) = std::sync::mpsc::channel::<crate::traits::MachineFatal>();
         let timer_manager = Arc::new(TimerManager::new());
 
         // Memory, and HEART, whose descriptors place it.
@@ -476,6 +481,7 @@ impl OctaneMachine {
             .iter()
             .map(|&&(kind, ref at, widget)| {
                 let board = ImpactXio::with_raster(widget, kind, heart.clone(), mem.clone(), status.clone(), (cfg.graphics.raster, cfg.graphics.gpu_backend.as_str()))?;
+                board.mgras().set_fatal_sender(fatal_tx.clone());
                 Ok((at.clone(), board))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -483,6 +489,7 @@ impl OctaneMachine {
             .iter()
             .map(|&&(kind, ref at, widget)| {
                 let board = Odyssey::new(widget, kind.as_str(), heart.clone(), mem.clone(), status.clone(), (cfg.graphics.threads(crate::config::VPRO_GRAPHICS_THREADS), cfg.graphics.tile), (cfg.graphics.raster, cfg.graphics.gpu_backend.as_str()))?;
+                board.set_fatal_sender(fatal_tx.clone());
                 Ok((at.clone(), board))
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -759,6 +766,8 @@ impl OctaneMachine {
             lifecycle: crate::machine_state::GuestState::Idle,
             disks,
             restored: Default::default(),
+            fatal_rx: Some(fatal_rx),
+            fatal_fault: None,
         })
     }
 
@@ -882,6 +891,10 @@ impl OctaneMachine {
     }
 
     pub fn start(&mut self) {
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to start machine after fatal device failure: {fault}");
+            return;
+        }
         if let Ok(starting) = self.lifecycle.transition(crate::machine_state::GuestState::Starting) {
             self.lifecycle = starting;
         }
@@ -912,6 +925,10 @@ impl OctaneMachine {
     /// PCI function's header returns to power-up (RST#).
     pub fn reset(&mut self) {
         self.stop();
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to reset machine after fatal device failure: {fault}");
+            return;
+        }
         if self.lifecycle == crate::machine_state::GuestState::PoweredOff {
             self.lifecycle = crate::machine_state::GuestState::Halted;
         }
@@ -957,6 +974,10 @@ impl OctaneMachine {
     /// Without the last the PROM's first graphics readback after a reset
     /// waits forever on a pipeline nothing drains.
     pub fn restart_peripherals(&mut self) {
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to restart peripherals after fatal device failure: {fault}");
+            return;
+        }
         self.timer_manager.clock().start();
         for d in self.devices() {
             d.start();
@@ -964,6 +985,10 @@ impl OctaneMachine {
     }
 
     fn start_cpus(&self) {
+        if let Some(fault) = &self.fatal_fault {
+            eprintln!("iris: refusing to start CPU after fatal device failure: {fault}");
+            return;
+        }
         for c in &self.cpus {
             c.clone().as_device().start();
         }
@@ -1137,7 +1162,8 @@ impl Workstation for OctaneMachine {
         let slot = self.machine_slot();
         let events = self.event_rx.take();
         assert!(events.is_some(), "register_system_controller called twice");
-        crate::workstation::register_system_controller(&self.monitor, slot, events);
+        crate::workstation::register_system_controller(&self.monitor, slot.clone(), events);
+        crate::workstation::register_fatal_controller(slot, self.fatal_rx.take());
     }
     fn monitor(&self) -> &Arc<crate::monitor::Monitor> {
         &self.monitor
@@ -1147,6 +1173,16 @@ impl Workstation for OctaneMachine {
     }
     fn set_lifecycle(&mut self, state: crate::machine_state::GuestState) {
         self.lifecycle = state;
+    }
+    fn fatal_fault(&self) -> Option<crate::traits::MachineFatal> {
+        self.fatal_fault.clone()
+    }
+    fn latch_fatal_fault(&mut self, fault: crate::traits::MachineFatal) -> bool {
+        if self.fatal_fault.is_some() {
+            return false;
+        }
+        self.fatal_fault = Some(fault);
+        true
     }
     fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> {
         self.gfx.iter().map(|(_, g)| g.display()).chain(self.vpro.iter().map(|(_, v)| v.display())).nth(n)
@@ -2419,6 +2455,39 @@ mod snapshot_tests {
         }).unwrap().join().unwrap();
     }
 
+    /// A graphics board's GPU fault reaches the machine, which stops and
+    /// refuses to start or reset again (`crate::gpu_fault`): the board's
+    /// power-on never runs, so even a rejection it would clear stays.
+    #[test]
+    fn a_gpu_board_fault_stops_the_octane_for_good() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("gpu-fatal");
+            let prom = empty_prom(&dir);
+            let mut m = machine_with(&prom, &dir, |cfg| {
+                cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::V12)));
+            });
+            Workstation::register_system_controller(&mut m);
+            let slot = m.machine_slot();
+            let fault = m.vpro[0].1.gpu_fault();
+            fault.fail(crate::gpu_fault::GpuFaultKind::Rejected, "GPU draw slot", "unsupported");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let latched = loop {
+                if let Some(f) = crate::workstation::with_machine_slot(&slot, |m| m.fatal_fault()).unwrap() {
+                    break f;
+                }
+                assert!(std::time::Instant::now() < deadline, "the fatal controller did not latch the fault");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert_eq!(latched.source, "VPro GPU raster");
+            assert!(m.start_guest().unwrap_err().contains("unsupported"));
+            Workstation::reset(&mut m);
+            assert!(fault.is_set(), "the refused reset did not power the board on");
+            m.start_cpus();
+            assert!(!Workstation::cpu_is_running(&m));
+            m.stop();
+        }).unwrap().join().unwrap();
+    }
+
     /// A snapshot of another machine, or with a boot flash of another size,
     /// is refused before the machine is touched: it carries on as it was.
     /// (One machine for both: every Octane a test builds holds one of the
@@ -2441,6 +2510,23 @@ mod snapshot_tests {
             let e = crate::snapshot::load_in(&mut a, &dir.join("saves"), "flash").unwrap_err();
             assert!(e.contains("flash"), "{e}");
             assert_eq!(digest(&a), before, "the machine is as it was");
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn power_off_allows_a_reset_unless_a_device_failed() {
+        use crate::machine_state::GuestState;
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            let dir = scratch("poweroff-reset");
+            let mut m = machine(&empty_prom(&dir), &dir);
+            m.set_lifecycle(GuestState::PoweredOff);
+            m.reset();
+            assert_eq!(m.status().state, GuestState::Halted);
+            m.stop();
+            m.set_lifecycle(GuestState::PoweredOff);
+            assert!(m.latch_fatal_fault(crate::traits::MachineFatal::new("test", "device failed")));
+            m.reset();
+            assert_eq!(m.status().state, GuestState::PoweredOff);
         }).unwrap().join().unwrap();
     }
 
