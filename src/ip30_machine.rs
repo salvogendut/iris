@@ -731,6 +731,9 @@ impl OctaneMachine {
             frames = Some(link.frames());
             nat = Some((link.nat(), (net.client_ip, net.gateway_ip, net.netmask)));
             eth.attach(link);
+        } else {
+            // An empty Ethernet port leaves the PHY on the MII bus with no cable.
+            eth.set_backend_link(false);
         }
         Ok(Self {
             activity_status: status,
@@ -1662,7 +1665,6 @@ mod snapshot_tests {
         cfg.headless = true;
         // Not CI mode: its overlays share one path per process, and the
         // tests run in parallel; this way each sits beside its own disk.
-        cfg.set_net(crate::config::NetMode::Off, None);
         let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         cfg.monitor_port = Some(held.local_addr().unwrap().port());
         let disk = dir.join("disk.raw");
@@ -1670,11 +1672,44 @@ mod snapshot_tests {
             std::fs::write(&disk, vec![0u8; 4 << 20]).unwrap();
         }
         cfg.devices.clear();
+        cfg.set_net(crate::config::NetMode::Off, None);
         crate::dev::serial_host::tests::free_ports(&mut cfg);
         cfg.set_graphics(None);
         cfg.set_disk(1, toml::from_str(&format!("path = {:?}\noverlay = true", disk.to_string_lossy())).unwrap());
         edit(&mut cfg);
         OctaneMachine::new(&cfg).expect("an Octane")
+    }
+
+    /// An empty Ethernet port leaves the PHY present but without carrier.
+    #[test]
+    fn ioc3_carrier_follows_the_ethernet_port_across_reset() {
+        use crate::config::NetMode;
+        use crate::dev::ioc3::eth::bits::MII_READ;
+        use crate::dev::ioc3::eth::reg::{MII_CONTROL, MII_DATA_R, MII_DATA_W};
+        use crate::pci::PciFunction;
+
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            for (mode, connected) in [(NetMode::Off, false), (NetMode::Nat, true)] {
+                let dir = scratch("eth-port");
+                let prom = empty_prom(&dir);
+                let m = machine_with(&prom, &dir, |cfg| cfg.set_net(mode, None));
+                let read = |reg| {
+                    m.ioc3.bar_write(0, MII_CONTROL, MII_READ | (1 << 5) | reg, 4);
+                    m.ioc3.bar_read(0, MII_DATA_R, 4)
+                };
+                let check = || {
+                    // Force 100/full to avoid waiting on auto-negotiation.
+                    m.ioc3.bar_write(0, MII_DATA_W, 0x2100, 4);
+                    m.ioc3.bar_write(0, MII_CONTROL, 1 << 5, 4);
+                    read(1); // clear the latched low link bit
+                    assert_eq!(read(1) & 4 != 0, connected, "{mode:?} BMSR");
+                    assert_eq!(read(0x11) & 1 != 0, connected, "{mode:?} QuickPoll");
+                };
+                check();
+                m.ioc3.eth().unwrap().reset();
+                check();
+            }
+        }).unwrap().join().unwrap();
     }
 
     /// The monitor answers `audio status` on the Octane for RAD1, which the
