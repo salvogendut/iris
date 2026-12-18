@@ -151,6 +151,8 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Networking
 
+- On Octane, `--device none@ethernet` now reports no carrier to the guest
+  even after resetting the IOC3 or forcing the link speed.
 - Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
   guest resets. All machines using the shared network link.
 - IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before
