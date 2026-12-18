@@ -3049,6 +3049,34 @@ impl Rss {
 
     fn get_line(&self, x: &Xfer, line: u32) -> Vec<u8> {
         let mut out = Vec::with_capacity((x.width * x.bpp) as usize);
+        // DMA ABGR8 on an ordinary 24-bit surface transfers the low
+        // word unchanged. Decode the source once per row and step over
+        // contiguous runs inside each RDRAM tile. Leave clipped rows,
+        // overlays, pairs, stencil and other conversions to pixel_bytes.
+        let pp1 = self.reg(reg::PP1FILLMODE);
+        if !x.pio_read && x.format == (8, 0) && x.bpp == 4 && x.block.dx() == 1
+            && self.reg(reg::ZST_STENCIL) == 0 && !rgb36(pp1)
+            && !ci_pixtype(pp1) && Pair::of(pp1).is_none()
+        {
+            let (fx, fy) = self.block_px(&x.block, 0, line as i32);
+            let src = self.source();
+            if src.kind == Kind::Wide && (0..HEIGHT as i32).contains(&fy)
+                && fx >= 0 && fx as usize + x.width as usize <= WIDTH
+            {
+                use super::pixmem::TILE_W;
+                let mut col = fx as usize;
+                let end = col + x.width as usize;
+                while col < end {
+                    let n = (TILE_W - col % TILE_W).min(end - col);
+                    let (i, _, _) = src.locate(col as u32, fy as u32);
+                    for &word in &self.mem.words[i..i + n] {
+                        out.extend_from_slice(&(word as u32).to_be_bytes());
+                    }
+                    col += n;
+                }
+                return out;
+            }
+        }
         let mut b = [0u8; PIXEL_MAX];
         for k in 0..x.width {
             let n = if generic_format(x.format) {
@@ -3619,6 +3647,40 @@ mod tests {
             r.write(reg::XFRMODE, mode, false);
             block(&mut r, 10, 5, 10, 5);
             assert_eq!(r.pio_read_hi(), expected, "xfrmode {mode:#x}");
+        }
+    }
+
+    #[test]
+    fn dma_abgr8_matches_pixel_reads_across_tiles() {
+        let mut r = x_server();
+        r.write(reg::PP1FILLMODE, 3 << 26 | 0x6300, false);
+        r.write(reg::FILLMODE, 4 << 22, false);
+        r.write(reg::XFRMODE, 0x80, false);
+        for size in [0x31e, 0x31f] {
+            r.write(reg::DRBSIZE, size, false);
+            let buf = r.source();
+            for line in 0..3 {
+                for col in 0..1280 {
+                    r.mem.put(&buf, col, 1008 - line,
+                        0xf_2900_0000 | (line as u64) << 16 | col as u64);
+                }
+            }
+            for (a, b) in [(0u32, 1279u32), (191, 603), (192, 192), (950, 85)] {
+                let width = a.abs_diff(b) + 1;
+                r.write(reg::XFRSIZE, 3 << 16 | width, false);
+                block(&mut r, a, 15, b, 17);
+                let x = r.xfer.as_ref().unwrap();
+                assert_eq!((x.format, x.bpp, x.width), ((8, 0), 4, width));
+                for line in 0..3 {
+                    let mut reference = Vec::new();
+                    for col in 0..width {
+                        let mut pixel = [0; PIXEL_MAX];
+                        r.pixel_bytes(x, line, col, &mut pixel);
+                        reference.extend_from_slice(&pixel[..4]);
+                    }
+                    assert_eq!(r.dma_read_line(line), reference);
+                }
+            }
         }
     }
 

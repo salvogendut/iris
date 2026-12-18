@@ -1609,21 +1609,34 @@ impl Hq3Engine {
                         }
                         v
                     }
-                    _ => {
-                        while stream.len() < len as usize && next_line < raster_lines.max(i + 1) {
-                            stream.extend(sink.dma_read_line(next_line));
-                            next_line += 1;
+                    _ => loop {
+                        if stream.len() >= len as usize || next_line >= raster_lines.max(i + 1) {
+                            let n = (len as usize).min(stream.len());
+                            break stream.drain(..n).collect();
                         }
-                        let n = (len as usize).min(stream.len());
-                        stream.drain(..n).collect()
-                    }
+                        let row = sink.dma_read_line(next_line);
+                        next_line += 1;
+                        // The normal case has one complete raster row per
+                        // host line. Give the formatter that row directly.
+                        if stream.is_empty() && row.len() == len as usize {
+                            break row;
+                        }
+                        stream.extend(row);
+                    },
                 };
                 // RGBorder (XFRMODE bit 22) is the raster engine's: it sends
                 // RGBA red first (`rss::xfer_format`).
                 format_pixels(self.formatter, &mut bytes);
-                for (k, b) in bytes.iter().take(len as usize).enumerate() {
-                    let Some(pa) = phys(a + k as u32) else { return };
-                    mem.write8(pa as u64, *b);
+                // As on uploads, each translation covers only one page.
+                // A short raster stream must leave the rest of the line alone.
+                let mut data = &bytes[..bytes.len().min(len as usize)];
+                let mut at = a;
+                while !data.is_empty() {
+                    let Some(pa) = phys(at) else { return };
+                    let n = data.len().min(0x1000 - (at & 0xFFF) as usize);
+                    write_host(&*mem, pa, &data[..n]);
+                    data = &data[n..];
+                    at = at.wrapping_add(n as u32);
                 }
             } else {
                 let mut bytes = vec![0u8; len as usize];
@@ -1647,6 +1660,20 @@ impl Hq3Engine {
                 }
             }
         }
+    }
+}
+
+/// Return one translated page fragment to ordinary RAM through the bus's
+/// block interface. No direct stores: the RAM device owns write tracking.
+/// Preserve individual byte transactions for MMIO and record/replay.
+fn write_host(mem: &dyn BusDevice, pa: u32, data: &[u8]) {
+    if mem.mem_ptr((pa & !7) as u64).is_some()
+        && crate::physical::write_bytes(mem, pa as u64, data) == crate::traits::BUS_OK
+    {
+        return;
+    }
+    for (i, &b) in data.iter().enumerate() {
+        mem.write8(pa as u64 + i as u64, b);
     }
 }
 
@@ -2022,6 +2049,60 @@ mod tests {
                 let slow: Vec<u8> = (0..len as u32).map(|i| ram.read8((pa + i) as u64).data).collect();
                 assert_eq!(fast, slow, "pa {pa:#x} len {len}");
             }
+        }
+    }
+
+    #[test]
+    fn write_host_respects_page_edges_and_byte_only_devices() {
+        use std::sync::Mutex;
+
+        struct Sink {
+            bytes: Mutex<Vec<u8>>,
+            mapped: bool,
+            block_ok: bool,
+            blocks: Mutex<usize>,
+        }
+        impl BusDevice for Sink {
+            fn mem_ptr(&self, addr: u64) -> Option<*const u64> {
+                self.mapped.then(|| self.bytes.lock().unwrap()[addr as usize..].as_ptr().cast())
+            }
+            fn write8(&self, addr: u64, val: u8) -> u32 {
+                self.bytes.lock().unwrap()[addr as usize] = val;
+                BUS_OK
+            }
+            fn write_block(&self, addr: u64, buf: &[u64]) -> u32 {
+                assert!(self.mapped);
+                assert_eq!(addr % 8, 0);
+                *self.blocks.lock().unwrap() += 1;
+                if !self.block_ok {
+                    return crate::traits::BUS_ERR;
+                }
+                let mut bytes = self.bytes.lock().unwrap();
+                for (i, w) in buf.iter().enumerate() {
+                    let at = addr as usize + 8 * i;
+                    bytes[at..at + 8].copy_from_slice(&w.to_be_bytes());
+                }
+                BUS_OK
+            }
+        }
+
+        let data: Vec<u8> = (0..4096).map(|i| (i * 13 + (i >> 8)) as u8).collect();
+        for (mapped, block_ok) in [(true, true), (true, false), (false, false)] {
+            let sink = Sink {
+                bytes: Mutex::new(vec![0x5a; 4096]),
+                mapped, block_ok, blocks: Mutex::new(0),
+            };
+            for start in 0..8 {
+                for len in [0, 1, 7, 8, 9, 15, 23, 4096 - start] {
+                    sink.bytes.lock().unwrap().fill(0x5a);
+                    write_host(&sink, start as u32, &data[..len]);
+                    let bytes = sink.bytes.lock().unwrap();
+                    assert!(bytes[..start].iter().all(|&b| b == 0x5a));
+                    assert_eq!(&bytes[start..start + len], &data[..len]);
+                    assert!(bytes[start + len..].iter().all(|&b| b == 0x5a));
+                }
+            }
+            assert_eq!(*sink.blocks.lock().unwrap() > 0, mapped);
         }
     }
 }
