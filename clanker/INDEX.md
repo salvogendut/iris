@@ -348,6 +348,7 @@ IMPACT (MGRAS/GR4): HQ3/GE HLE, RSS raster, pixel memory, the raster JIT. Hardwa
 | [gl-lines-follow-diamond-exit.md](mgras/gl-lines-follow-diamond-exit.md) | rule | GL lines are drawn by diamond exit with the minor offset (even widths judged half a pixel off); the start pixel is in, colours extrapolate to the first centre; smooth width-1 lines and smooth points follow measured coverage (a smooth point's pixel box is latched at glPointSize), wider smooth lines are aliased |
 | [subtract-blend-follows-the-real-board.md](mgras/subtract-blend-follows-the-real-board.md) | rule | IMPACT's SUBTRACT / REVERSE_SUBTRACT drop or un-invert factors for some alpha/constant pairs; the GE HLE copies the board (309 of 312 cells) |
 | [swap-waits-for-raster.md](mgras/swap-waits-for-raster.md) | rule | Report SCHEDULE_SWAP only once the raster engines have drawn the frame |
+| [readback-preserves-dma-page-boundaries.md](mgras/readback-preserves-dma-page-boundaries.md) | rule | IMPACT readback can copy complete ABGR8 rows but must translate each page and keep RAM writes on the bus |
 | [engine-pipeline-performance.md](mgras/engine-pipeline-performance.md) | measure | The CPU -> HQ -> raster pipeline: what made it slow |
 | [eram-state-ideas.md](mgras/eram-state-ideas.md) | open | GE state and ERAM: ideas for later (not built) |
 | [eram-transfers-come-once-per-ge.md](mgras/eram-transfers-come-once-per-ge.md) | rule | ERAM transfers come once per GE11 (Maximum Impact) |

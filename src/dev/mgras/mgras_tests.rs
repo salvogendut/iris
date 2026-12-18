@@ -481,6 +481,36 @@ fn ci_dma_write_into_buffer_b() {
 }
 
 #[test]
+fn dma_raster_and_host_line_lengths_can_differ() {
+    for (lines, len) in [(1, 6), (2, 3), (3, 2)] {
+        let m = live_board();
+        x_server(&m);
+        direct_rss(&m, FILLMODE, FILL_FAST, false);
+        for k in 0..6 {
+            let (x, y) = (20 + k % 3, 30 + k / 3);
+            direct_rss(&m, FILL_COLOR_R, k + 7, false);
+            block(&m, x, y, x, y);
+        }
+        let mem = dma_setup(&m);
+        fifo_dma(&m, 0x04, 8);
+        fifo_dma(&m, 0x07, lines);
+        fifo_dma(&m, 0x08, len);
+        direct_rss(&m, FILLMODE, 4 << 22, false);
+        direct_rss(&m, XFRMODE, 0, false);
+        direct_rss(&m, XFRSIZE, 2 << 16 | 3, false);
+        block(&m, 20, 30, 22, 31);
+        fifo_dma(&m, 0x0B, 0x9);
+        fifo_rss(&m, XFRCONTROL, 9, false);
+        m.state_hash();
+        let bytes = mem.bytes.lock();
+        assert_eq!(bytes.len(), 6);
+        for k in 0..6 {
+            assert_eq!(bytes[&(0x2000 + k / len * 8 + k % len)], (k + 7) as u8);
+        }
+    }
+}
+
+#[test]
 fn dma_read_to_host_memory() {
     let m = live_board();
     x_server(&m);
