@@ -86,6 +86,13 @@ release their media and renderer. A stopped CPU alone does not imply power-off:
 monitor pauses and breakpoints must remain distinct. Repeated stops preserve the
 power-off state; `machine-start` resets powered-off hardware before starting.
 
+For synthetic US-keymap text, `Ps2Controller::push_kb_us` delivers a key with
+ANSI scancode mapping without changing the configured host keyboard shape.
+`push_kb` keeps the ISO/JIS physical-key remapping for normal host input.
+Both paths honor the guest's scancode set, scanning modes, keyboard presence
+and redirected input sink. `HostInput::type_text` and `Ps2Controller::type_char`
+use the synthetic path; the guest still needs a US character map for that text.
+
 The monitor's system controller, the machine-events thread and the CI server
 reach the machine through one shared `MachineSlot` per machine, which the
 machine's `Drop` nulls, so a holder that outlives the machine (the monitor,
@@ -119,13 +126,6 @@ or generate input. The wiring survives guest resets; it is host configuration,
 not snapshot state. Frontends still select the PROM serial console and install
 the appropriate serial backend before construction. An Onyx 3000 can omit its
 graphics brick in this mode while retaining its C-bricks and I-brick.
-
-For synthetic US-keymap text, `Ps2Controller::push_kb_us` delivers a key with
-ANSI scancode mapping without changing the configured host keyboard shape.
-`push_kb` keeps the ISO/JIS physical-key remapping for normal host input.
-Both paths honor the guest's scancode set, scanning modes, device presence and
-redirected input sink. `type_char` uses the synthetic path too; the guest still
-needs a US character map for its ASCII conversion.
 
 Embedding frontends can obtain the newer platforms' onboard SCSI buses with
 `Workstation::frontend_scsi_bus`, or the IP35 Fibre Channel loop with
