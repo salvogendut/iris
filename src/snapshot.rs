@@ -193,6 +193,9 @@ pub fn check_provenance(m: &Manifest, want: &Layout) -> Result<(), String> {
     if let Some(e) = cache_model_mismatch(m.cpu_cache.as_deref(), m.cpu_model.as_deref(), &want.cpu.1) {
         fatal.push(e);
     }
+    if m.cpus != want.cpus.max(1) {
+        fatal.push(format!("snapshot was taken with cpus = {}, this machine has cpus = {} (set [machine] cpus = {} to load it)", m.cpus, want.cpus.max(1), m.cpus));
+    }
     for d in &m.disks {
         match want.disks.iter().find(|c| c.at == d.at) {
             None => fatal.push(format!("snapshot disk at {} ('{}') is not configured in this run", d.at, d.path)),
@@ -373,6 +376,9 @@ pub struct Manifest {
     /// for the O2. None for the Indy and Indigo2 and every older manifest. A
     /// snapshot loads only into the machine it names.
     pub machine: Option<String>,
+    /// Processors at capture time. Written only when more than one, so a
+    /// one-processor manifest reads as it always did; absent means one.
+    pub cpus: usize,
 }
 
 impl Manifest {
@@ -400,6 +406,7 @@ impl Manifest {
             cpu_model: None,
             cpu_cache: None,
             machine: None,
+            cpus: 1,
         }
     }
 
@@ -453,6 +460,9 @@ impl Manifest {
         }
         if let Some(nv) = &self.nvram {
             tbl.insert("nvram".into(), Value::String(nv.clone()));
+        }
+        if self.cpus > 1 {
+            tbl.insert("cpus".into(), Value::Integer(self.cpus as i64));
         }
         if let Some(m) = &self.machine {
             tbl.insert("machine".into(), Value::String(m.clone()));
@@ -508,6 +518,10 @@ impl Manifest {
         let cpu_model = tbl.get("cpu_model").and_then(|x| x.as_str()).map(String::from);
         let cpu_cache = tbl.get("cpu_cache").and_then(|x| x.as_str()).map(String::from);
         let machine = tbl.get("machine").and_then(|x| x.as_str()).map(String::from);
+        let cpus = match tbl.get("cpus") {
+            None => 1,
+            Some(v) => v.as_integer().filter(|&n| n >= 1).ok_or("snapshot.toml: cpus is not a processor count")? as usize,
+        };
         Ok(Self {
             schema_version,
             iris_git_rev,
@@ -523,6 +537,7 @@ impl Manifest {
             cpu_model,
             cpu_cache,
             machine,
+            cpus,
         })
     }
 }
@@ -697,6 +712,8 @@ pub struct Layout {
     pub nvram: Option<String>,
     /// CPU model and cache kind.
     pub cpu: (String, String),
+    /// Processors; 0 is read as one, for the machines that have only one.
+    pub cpus: usize,
     pub states: Vec<String>,
     /// Raw files and the length each must have; 0 for any.
     pub files: Vec<(String, usize)>,
@@ -750,9 +767,21 @@ pub(crate) fn save_paused_in<W: Workstation + ?Sized>(m: &mut W, saves: &Path, n
     write(m, saves, name, parent)
 }
 
+/// A processor whose cache holds lines of memory, as a PROM's cache-as-RAM phase does: the
+/// snapshot would not carry them, and its load would be refused, so the save is refused now.
+fn held_cache_lines(image: &Image) -> Option<String> {
+    image.states.iter().find_map(|(name, state)| {
+        let n = state.get("cache")?.get("held_lines")?.as_integer()?;
+        Some(format!("{name} holds {n} cache lines of memory (the PROM is running from its cache); save again once it has started memory"))
+    })
+}
+
 fn write<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str, parent: Option<String>) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let (layout, image) = (m.snapshot_layout(), m.capture()?);
+    if let Some(why) = held_cache_lines(&image) {
+        return Err(why);
+    }
     let snap = Snapshot::new(saves.join(name));
     snap.ensure_dir().map_err(io)?;
     let marker = snap.dir.join(INCOMPLETE[0]);
@@ -764,6 +793,7 @@ fn write<W: Workstation + ?Sized>(m: &W, saves: &Path, name: &str, parent: Optio
     manifest.devices = layout.slots;
     manifest.nvram = layout.nvram;
     (manifest.cpu_model, manifest.cpu_cache) = (Some(layout.cpu.0), Some(layout.cpu.1));
+    manifest.cpus = layout.cpus.max(1);
     snap.write_manifest(&manifest).map_err(io)?;
     for (name, state) in &image.states {
         snap.write_state(name, state).map_err(io)?;
@@ -1157,6 +1187,7 @@ mod tests {
             cpu_model: Some("R5000".into()),
             cpu_cache: Some("shadow".into()),
             machine: Some("o2_ip32".into()),
+            cpus: 1,
         };
         let v = m.to_toml();
         let m2 = Manifest::from_toml(&v).expect("parse");
@@ -1192,6 +1223,7 @@ mod tests {
             cpu_model: None,
             cpu_cache: None,
             machine: None,
+            cpus: 1,
         };
         let v = m.to_toml();
         let m2 = Manifest::from_toml(&v).expect("parse");
@@ -1204,6 +1236,42 @@ mod tests {
         assert!(m2.nvram.is_none());
         assert!(m2.cpu_model.is_none(), "legacy manifest has no cpu_model");
         assert!(m2.machine.is_none(), "an Indy/Indigo2 manifest names no machine");
+        assert_eq!(m2.cpus, 1);
+        assert!(v.get("cpus").is_none(), "one processor writes no key, so the manifest is as before");
+    }
+
+    /// A processor holding cache lines of memory, which a snapshot does not carry, refuses the
+    /// save, naming the processor; one holding none does not.
+    #[test]
+    fn a_processor_running_from_its_cache_refuses_the_save() {
+        let state = |held: Option<i64>| {
+            let mut cache = toml::map::Map::new();
+            if let Some(n) = held {
+                cache.insert("held_lines".into(), Value::Integer(n));
+            }
+            Value::Table([("cache".to_string(), Value::Table(cache))].into_iter().collect())
+        };
+        let image = |states: Vec<(String, Value)>| Image { states, ..Default::default() };
+        assert_eq!(held_cache_lines(&image(vec![("cpu".into(), state(None)), ("cpu1".into(), state(None))])), None);
+        let why = held_cache_lines(&image(vec![("cpu".into(), state(None)), ("cpu1".into(), state(Some(1024)))])).unwrap();
+        assert!(why.contains("cpu1 holds 1024 cache lines"), "{why}");
+    }
+
+    /// A snapshot loads only with the processor count it was taken with.
+    #[test]
+    fn a_snapshot_keeps_its_processor_count() {
+        let mut m = Manifest::for_current_save();
+        m.cpus = 2;
+        let v = m.to_toml();
+        assert_eq!(v.get("cpus").and_then(|c| c.as_integer()), Some(2));
+        assert_eq!(Manifest::from_toml(&v).unwrap().cpus, 2);
+        let layout = |cpus| Layout { cpus, cpu: (String::new(), "full".into()), ..Default::default() };
+        assert!(check_provenance(&m, &layout(2)).is_ok());
+        let e = check_provenance(&m, &layout(1)).unwrap_err();
+        assert!(e.contains("taken with cpus = 2, this machine has cpus = 1"), "{e}");
+        m.cpus = 1;
+        assert!(check_provenance(&m, &layout(0)).is_ok(), "a layout's 0 is one processor");
+        assert!(check_provenance(&m, &layout(2)).unwrap_err().contains("taken with cpus = 1, this machine has cpus = 2"));
     }
 
     #[test]
