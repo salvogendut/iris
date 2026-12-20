@@ -117,7 +117,9 @@ fn command(s: &mut TcpStream, cmd: &str) -> String {
 fn loads(fixture: &str, profile: &str, prom_bytes: usize, banks: &str, older: Option<u32>) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots").join(fixture);
     assert!(src.is_dir(), "fixture {} is missing", src.display());
-    let dir: PathBuf = std::env::temp_dir().join(format!("iris-snapshot-schemas-{fixture}-{}", std::process::id()));
+    // The load and refusal cases share a fixture and run concurrently.
+    let schema = older.unwrap_or(iris::snapshot::SCHEMA_VERSION);
+    let dir: PathBuf = std::env::temp_dir().join(format!("iris-snapshot-schemas-{fixture}-{schema}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     copy_dir(&src, &dir.join("saves"));
     let manifest = dir.join("saves/fixture/snapshot.toml");

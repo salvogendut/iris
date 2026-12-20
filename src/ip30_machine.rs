@@ -585,7 +585,7 @@ impl OctaneMachine {
         let cpus: Vec<Arc<dyn CpuDevice>> = (0..cpu_count)
             .map(|id| {
                 let (sysad, cached, tm, fasttick) = (phys.phys.clone(), flash_lines[id as usize].clone(), &timer_manager, ticks[id as usize].clone());
-                crate::with_cpu!(part, true, false, C => Self::build_cpu::<C>(id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid), part.prid(), cfg.perf.sgiemu_optimizations))
+                Self::build_cpu(part, id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid), cfg.perf.sgiemu_optimizations)
             })
             .collect();
         let cpu = cpus[0].clone();
@@ -824,7 +824,8 @@ impl OctaneMachine {
 
     /// An Octane's processor `id` of `cpu_count` over cache type `C`.
     #[allow(clippy::too_many_arguments)]
-    fn build_cpu<C>(
+    fn build_cpu(
+        part: &'static crate::cpu::parts::Part,
         id: u8,
         cpu_count: u8,
         memory: Arc<crate::memory_map::MemoryMap>,
@@ -834,35 +835,33 @@ impl OctaneMachine {
         count_hz: u64,
         fasttick: Arc<AtomicU64>,
         ids: (Option<u32>, Option<u32>),
-        prid: u32,
         sgiemu_optimizations: bool,
-    ) -> Arc<dyn CpuDevice>
-    where
-        C: crate::cpu::mips_cache_v2::CpuModel + MipsCache + From<Arc<dyn BusDevice>> + 'static,
-        MipsCpu<MipsTlb, C>: CpuDevice,
-    {
-        let cfg = MipsCpuConfig::for_model::<C>(memory).with_prid(prid).with_sgiemu_optimizations(sgiemu_optimizations);
-        let tlb = MipsTlb::new(cfg.tlb_entries);
-        let mut exec: MipsExecutor<MipsTlb, C> = MipsExecutor::new(sysad, tlb, &cfg);
-        exec.set_ids(ids.0, ids.1);
-        // Cached accesses see the PROM's dirty flash lines; see `CachedFlashLines`.
-        exec.cache = C::from(cached as Arc<dyn BusDevice>);
-        exec.core.set_timer_manager(tm.clone());
-        exec.core.set_count_hz(count_hz);
-        exec.core.fasttick_count = fasttick;
-        // IRIX zeroes Count and arms Compare a few instructions later; see
-        // `MipsCore::count_write_samples`.
-        exec.core.count_write_samples = true;
-        // The R10000 drives 40 physical address bits; HEART decodes them all.
-        // EntryLo bits 33:32 are physical 39:38; a guest that keeps software
-        // flags there clears them with FrameMask, so no narrowing is needed.
-        exec.phys_mask = (1 << 40) - 1;
-        exec.core.cpu_id = id;
-        exec.core.smp = cpu_count > 1;
-        exec.batch_hook = Some(Box::new(move |exec: &mut MipsExecutor<MipsTlb, C>| {
-            LAST_PC[id as usize].store(exec.core.pc, Ordering::Relaxed);
-        }));
-        Arc::new(MipsCpu::new(exec))
+    ) -> Arc<dyn CpuDevice> {
+        let tm = tm.clone();
+        crate::cpu::build::build(crate::cpu::build::CpuSpec {
+            sgiemu_optimizations,
+            ids,
+            // The R10000 drives 40 physical address bits; HEART decodes them all.
+            // EntryLo bits 33:32 are physical 39:38; a guest that keeps software
+            // flags there clears them with FrameMask, so no narrowing is needed.
+            phys_mask: Some((1 << 40) - 1),
+            core: Some(Box::new(move |core| {
+                core.set_timer_manager(tm);
+                core.set_count_hz(count_hz);
+                core.fasttick_count = fasttick;
+                // IRIX zeroes Count and arms Compare a few instructions later; see
+                // `MipsCore::count_write_samples`.
+                core.count_write_samples = true;
+                core.cpu_id = id;
+                core.smp = cpu_count > 1;
+            })),
+            // Cached accesses see the PROM's dirty flash lines; see `CachedFlashLines`.
+            cache_bus: Some(cached as Arc<dyn BusDevice>),
+            batch_hook: Some(Box::new(move |exec| {
+                LAST_PC[id as usize].store(exec.core().pc, Ordering::Relaxed);
+            })),
+            ..crate::cpu::build::CpuSpec::new(part, sysad, memory)
+        })
     }
 
     /// The devices with threads or time of their own, in start order; stop
@@ -1203,7 +1202,7 @@ impl Workstation for OctaneMachine {
     fn fasttick_count(&self) -> Arc<AtomicU64> {
         self.cpus[0].fasttick_count()
     }
-    fn cpu_counters(&self) -> Vec<(crate::cpu::mips_core::CyclesPtr, Arc<AtomicU64>)> {
+    fn cpu_counters(&self) -> Vec<(crate::traits::CyclesPtr, Arc<AtomicU64>)> {
         self.cpus.iter().map(|c| (c.cycles_ptr(), c.fasttick_count())).collect()
     }
     fn get_ci_serial(&self) -> Option<Arc<crate::dev::serial_host::CiSerialBackend>> {
@@ -1615,10 +1614,10 @@ mod snapshot_tests {
     use crate::workstation::Workstation;
     use crate::cpu::mips_exec::CpuStateDigest;
 
-    /// The stock PROM: the file `IRIS_IP30_PROM` names (to try another release), else the
+    /// The stock PROM: the file `IRIS_TEST_IP30_PROM` names (to try another release), else the
     /// PROM built into iris.
     fn prom() -> String {
-        std::env::var("IRIS_IP30_PROM").unwrap_or_else(|_| "(embedded)".into())
+        iris_env::TEST_IP30_PROM.get().unwrap_or("(embedded)").into()
     }
 
     /// A test's own directory, removed when the test ends, failed or not.
