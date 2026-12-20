@@ -373,14 +373,14 @@ mod lifecycle_tests {
     use crate::gfx_display::DisplayStop;
 
     struct Display {
-        screen: Mutex<crate::disp::Rex3Screen>,
+        screen: Mutex<crate::disp::Screen>,
         renderer: Mutex<Option<Box<dyn Renderer>>>,
         stop: DisplayStop,
     }
     impl GfxDisplay for Display {
         fn display_stop(&self) -> &DisplayStop { &self.stop }
         fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { &self.renderer }
-        fn screen(&self) -> &Mutex<crate::disp::Rex3Screen> { &self.screen }
+        fn screen(&self) -> &Mutex<crate::disp::Screen> { &self.screen }
         fn request_screenshot(&self) { self.request_frame(); }
         fn cycles(&self) -> crate::cpu::mips_core::CyclesPtr { panic!("VNC does not read CPU counters") }
         fn request_frame(&self) {
@@ -395,7 +395,7 @@ mod lifecycle_tests {
     #[test]
     fn first_viewer_gets_fresh_pixels_and_drop_joins_partial_handshake() {
         use std::io::Read;
-        let mut screen = crate::disp::Rex3Screen::new();
+        let mut screen = crate::disp::Screen::new();
         screen.width = 2;
         screen.height = 1;
         let display = Arc::new(Display {

@@ -382,7 +382,7 @@ impl Bcm5701 {
     /// The processors' cycle counters, by CPU number, which hold a
     /// completion until the processor that sent last has run on (see
     /// `rx_arrival_cycles`). Set before the machine starts.
-    pub fn set_cpu_cycles(&self, cycles: Vec<crate::cpu::mips_core::CyclesPtr>) {
+    pub fn set_cpu_cycles(&self, cycles: Vec<crate::traits::CyclesPtr>) {
         self.st.lock().cpu_cycles = cycles;
     }
 
@@ -486,8 +486,7 @@ impl Bcm5701 {
             ("link", |d| d.link.is_locked()),
             ("irq_order", |d| d.irq_order.is_locked()),
         ] {
-            let me = Arc::downgrade(self);
-            crate::locks::register_lock(format!("bcm5701::{what}"), move || me.upgrade().is_some_and(|d| probe(&d)));
+            crate::locks::register_mutex_fn(format!("bcm5701::{what}"), self, probe);
         }
     }
 

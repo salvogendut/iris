@@ -40,7 +40,7 @@ static EXIT_ON_GUEST_POWEROFF: std::sync::atomic::AtomicBool = std::sync::atomic
 
 /// Set the process-wide guest power-off policy before starting a workstation.
 /// False stops the guest but leaves the embedding application's event loop alive.
-/// The standalone default is true; IRIS_NO_EXIT_ON_POWEROFF still disables exit.
+/// The standalone default is true; IRIS_EXIT_ON_POWEROFF=0 still disables exit.
 pub fn set_exit_on_guest_poweroff(enabled: bool) {
     EXIT_ON_GUEST_POWEROFF.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
@@ -322,7 +322,7 @@ pub trait Workstation: Send {
     /// Every CPU's retired-cycle counter and clock-tick counter, CPU 0 first,
     /// for the front-end's MIPS and Hz. A machine with one CPU needs no more
     /// than the default.
-    fn cpu_counters(&self) -> Vec<(crate::cpu::mips_core::CyclesPtr, Arc<AtomicU64>)> {
+    fn cpu_counters(&self) -> Vec<(crate::traits::CyclesPtr, Arc<AtomicU64>)> {
         self.get_display().map(|d| (d.cycles(), self.fasttick_count())).into_iter().collect()
     }
 
@@ -894,7 +894,7 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-/// How many exits `IRIS_NO_EXIT_ON_POWEROFF` has turned into returns (and
+/// How many exits `IRIS_EXIT_ON_POWEROFF=0` has turned into returns (and
 /// developer-build power-offs, which never exit), for the tests that wait for one.
 #[cfg(test)]
 pub(crate) static EXIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -929,12 +929,13 @@ fn remove_listed(list: &Mutex<Vec<std::path::PathBuf>>) {
 /// in `stop_and_flush`, the work that makes the guest's writes durable
 /// (`stop_and_flush`, `stop_and_flush_slot`, or `flushed` around a bus's
 /// `flush_disks`), whose [`Flushed`] result the type requires. It runs first,
-/// then the process exits unless `IRIS_NO_EXIT_ON_POWEROFF` is set, the escape
-/// hatch for hosts that embed iris and for tests. That variable suppresses
+/// then the process exits unless `IRIS_EXIT_ON_POWEROFF` is off (`0`, or
+/// `iris_env::EXIT_ON_POWEROFF.set(false)`), the escape hatch for hosts that
+/// embed iris and for tests. That switch suppresses
 /// every exit through here, the terminal console's `quit` too. A guard test
 /// fails on any other `process::exit` in the library.
 pub fn exit_process(at: &str, code: i32, stop_and_flush: impl FnOnce() -> Flushed) {
-    let exiting = std::env::var_os("IRIS_NO_EXIT_ON_POWEROFF").is_none();
+    let exiting = iris_env::EXIT_ON_POWEROFF.on();
     // The console's line editor may be waiting for input on another thread
     // with the terminal in raw mode; give the shell its terminal back. Before
     // the flush too, so what the flush reports prints as ordinary lines.
@@ -944,7 +945,7 @@ pub fn exit_process(at: &str, code: i32, stop_and_flush: impl FnOnce() -> Flushe
     let Flushed(()) = stop_and_flush();
     crate::devlog::DEVLOG.sync();
     if !exiting {
-        eprintln!("iris: exit at {at} suppressed (IRIS_NO_EXIT_ON_POWEROFF)");
+        eprintln!("iris: exit at {at} suppressed (IRIS_EXIT_ON_POWEROFF=0)");
         #[cfg(test)]
         EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
@@ -1028,7 +1029,7 @@ pub(crate) fn register_system_controller(
                             }
                         };
                         // Embedded hosts can keep the process alive through the
-                        // API or IRIS_NO_EXIT_ON_POWEROFF; both still flush disks.
+                        // API or IRIS_EXIT_ON_POWEROFF=0; both still flush disks.
                         #[cfg(not(feature = "developer"))]
                         if EXIT_ON_GUEST_POWEROFF.load(std::sync::atomic::Ordering::Relaxed) {
                             exit_process("power-off", 0, flush);

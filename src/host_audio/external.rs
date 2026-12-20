@@ -218,7 +218,7 @@ mod tests {
             "test",
             2,
             &[48_000, 24_000],
-            "IRIS_TEST_NO_CAPTURE",
+            &iris_env::TEST_CAPTURE,
         )
         .unwrap();
         let mut stream = factory.0.lock().unwrap().take().unwrap();
@@ -275,7 +275,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            crate::host_audio::open_output(&config, "test", 2, 48_000, "IRIS_TEST_NO_CAPTURE")
+            crate::host_audio::open_output(&config, "test", 2, 48_000, &iris_env::TEST_CAPTURE)
                 .is_none()
         );
         let text = toml::to_string(&config).unwrap();

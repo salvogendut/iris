@@ -10,7 +10,7 @@ A screenshot ending mid-shutdown therefore does not establish a guest hang.
 The shared event controller sets `GuestState::PoweredOff` after upstream's
 `stop_and_flush()` (flush, stop, flush), under the same machine-slot lock.
 The API's disabled-exit branch must still run this sequence, even without
-`IRIS_NO_EXIT_ON_POWEROFF`; otherwise the host can observe completion before
+`IRIS_EXIT_ON_POWEROFF=0`; otherwise the host can observe completion before
 the disk overlay's sector record is durable. Process exits still go through
 `exit_process`, which requires the flush result. The embedded power-off test
 uses a subprocess without the environment override to check both survival
