@@ -144,11 +144,13 @@ type = "personal_video"
 at = "slot_b"
 ```
 
-IRIX needs its software (the `evo` product and, on 6.5.30, its `evo_6530m`
-update; both are in `dist/unbundled` on the second 6.5.30 overlay disc)
-and a kernel rebuilt with it. With both, `hinv` lists `Personal Video: unit 1,
-revision 2.0`, and with `/usr/etc/videod` running, `vlinfo` lists the board's
-video sources, drains and controls.
+Install the `evo` base product from the **OCTANE Personal Video for IRIX
+6.5** CD. For IRIX 6.5.30, also open `dist/unbundled` on the second 6.5.30
+overlay disc for the `evo_6530m` update. If `inst` reports a missing base
+product, add the Personal Video CD as a distribution before installing.
+Rebuild the guest kernel and reboot. Check for `Personal Video: unit 1,
+revision 2.0` in `hinv`. With `/usr/etc/videod` running, `vlinfo` lists the
+board's video sources, drains and controls.
 
 A `camera` entry at the board's `video` slot is what its inputs see:
 
