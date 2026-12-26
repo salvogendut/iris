@@ -460,7 +460,9 @@ fn validate_limits(limits: &wgpu::Limits) -> Result<(), ResidentError> {
         }
     };
     let grid = TileGrid::new(REX3_SCREEN_WIDTH as u32, REX3_SCREEN_HEIGHT as u32);
-    let workgroup_bytes = 4 * (MASK_WORDS * (1 + COARSE * COARSE) + 64 + 2);
+    // The bin kernel's workgroup memory: the coarse mask, a count a lane,
+    // and two words.
+    let workgroup_bytes = 4 * (MASK_WORDS + 64 + 2);
     check(
         "max_buffer_size",
         limits.max_buffer_size,
@@ -598,6 +600,9 @@ pub trait ResidentBackend: Send {
 
     fn flush_if_due(&mut self, _now: Instant) -> Result<(), ResidentError> { Ok(()) }
 
+    /// Whether a batch is open and counting toward its flush age.
+    fn batch_pending(&self) -> bool { false }
+
     fn host_read_result(&mut self, _qwords: u64, _generation_ns: u64) -> Result<(), ResidentError> { Ok(()) }
 
     /// Submit the accepted prefix and return the selected full planes at its
@@ -703,6 +708,11 @@ impl ResidentRaster {
 
     pub(crate) fn gpu(&self) -> Option<Arc<Gpu>> {
         self.backend.gpu().cloned()
+    }
+
+    /// Whether the backend has a batch open (its flush age is running).
+    pub(crate) fn batch_pending(&self) -> bool {
+        self.backend.batch_pending()
     }
 
     fn run<T>(&mut self, operation: impl FnOnce(&mut dyn ResidentBackend) -> Result<T, ResidentError>) -> Result<T, ResidentError> {
@@ -1886,6 +1896,11 @@ impl ResidentBackend for ResidentGpu {
 
     fn submit(&mut self) -> Result<(), ResidentError> {
         self.submit_for(FlushReason::Explicit)
+    }
+
+    /// Whether a batch is open and counting toward its flush age.
+    fn batch_pending(&self) -> bool {
+        self.batch_started.is_some()
     }
 
     fn flush_if_due(&mut self, now: Instant) -> Result<(), ResidentError> {

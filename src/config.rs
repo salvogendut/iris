@@ -562,12 +562,15 @@ pub struct CameraDevice {
     /// Field rate (60 or 50 Hz) and field size.
     #[serde(default)]
     pub standard: VinoStandard,
+    /// How a picture that is not 4:3 fits the frame: `stretch` or `letterbox`.
+    #[serde(default)]
+    pub fit: crate::dev::camera::Fit,
 }
 
 fn webcam() -> String { "webcam:0".into() }
 
 impl Default for CameraDevice {
-    fn default() -> Self { CameraDevice { backend: webcam(), standard: VinoStandard::default() } }
+    fn default() -> Self { CameraDevice { backend: webcam(), standard: VinoStandard::default(), fit: Default::default() } }
 }
 
 impl CameraDevice {
@@ -1135,8 +1138,9 @@ pub struct GraphicsSection {
     #[serde(default = "default_graphics_tile")]
     pub tile: u32,
     /// Where the raster unit runs: `cpu` (the threads above; IMPACT's raster
-    /// engine threads) or `wgpu` (the host GPU through wgpu compute; needs
-    /// the `wgpu` feature).
+    /// engine threads), `wgpu` (the host GPU through wgpu compute; needs
+    /// the `wgpu` feature) or `auto` (the front end chooses: see
+    /// `RasterUnit::Auto`).
     #[serde(default)]
     pub raster: RasterUnit,
     /// How a wgpu raster (Newport, IMPACT, VPro) reaches the window. Unset
@@ -1168,9 +1172,13 @@ pub enum UiRenderer {
 pub use crate::gfx_display::{GraphicsBoard, RasterUnit, WgpuPresent};
 
 impl GraphicsSection {
-    /// `threads`, or the board's `default` when unset.
+    /// `threads` when set — an explicit count always wins — or the board's
+    /// `default`, reduced on a small host (see [`auto_graphics_threads`]).
     pub fn threads(&self, default: usize) -> usize {
-        self.threads.unwrap_or(default).max(1)
+        match self.threads {
+            Some(n) => n.max(1),
+            None => auto_graphics_threads(default, host_parallelism()),
+        }
     }
 
     pub fn wgpu_present(&self) -> WgpuPresent {
@@ -1639,6 +1647,16 @@ pub struct Jitv2Config {
     /// thread at the dispatch gate (`sync`). See [`JitCompile`].
     #[serde(default)]
     pub compile: JitCompile,
+    /// How many consecutive guest instructions share one pending-interrupt
+    /// check in compiled code (`j2 intrun`; `IRIS_JIT_INTRUN` overrides
+    /// this when set). The default, 1, checks at every instruction. A higher
+    /// run emits fewer checks and smaller regions, which measured faster on a
+    /// 2-core host, and takes timer and device interrupts up to that many
+    /// guest instructions late. It is a setting for the hosts that gain, not
+    /// the default for all. Range 1..=[`MAX_JITV2_INTRUN`]; 8 gets nearly all
+    /// of the gain.
+    #[serde(default = "default_jitv2_intrun", skip_serializing_if = "is_default_jitv2_intrun")]
+    pub intrun: u32,
     /// Keep compiled pages on disk across runs (`IRIS_JIT_CACHE`). 86-95%
     /// warm hits in the measurements in `docs/jitv2-persistent-cache.md`.
     #[serde(default)]
@@ -1653,6 +1671,19 @@ pub struct Jitv2Config {
 }
 
 fn default_jitv2_threads() -> usize { 1 }
+
+/// The unset `[jitv2] intrun` default (`j2 intrun`'s compile-time run
+/// length). Mirrors `jitv2::codegen::DEFAULT_INTERRUPT_RUN` in iris-cpu;
+/// a test asserts the two agree under the `jitv2` feature.
+pub const DEFAULT_JITV2_INTRUN: u32 = 1;
+
+/// The largest `[jitv2] intrun` accepted. Mirrors
+/// `jitv2::codegen::MAX_INTERRUPT_RUN` in iris-cpu (asserted there too).
+pub const MAX_JITV2_INTRUN: u32 = 32;
+
+fn default_jitv2_intrun() -> u32 { DEFAULT_JITV2_INTRUN }
+
+fn is_default_jitv2_intrun(n: &u32) -> bool { *n == DEFAULT_JITV2_INTRUN }
 
 /// Most compile threads an unset `[jitv2] threads` gives: what was measured.
 /// Four threads cut IRIX login time by 12-19% against one in the median and
@@ -1710,9 +1741,35 @@ pub fn auto_jitv2_threads(guest_cpus: usize, host_cpus: usize) -> (usize, String
     (threads, reason)
 }
 
+/// The raster thread count for a board whose default is `default` when
+/// `[graphics] threads` is unset: `default`, less one on a host with at
+/// most four usable CPUs, and one on a host with at most two.
+///
+/// The boards' own front-end and raster threads (VPro's work and raster
+/// threads, the O2 engine thread the count includes, Kona's `kona-hip`)
+/// are not part of any budget here — they mostly wait on the workers —
+/// but together with the guest CPU thread and the display refresh they
+/// are always runnable while a frame draws. On a two-logical-CPU host
+/// the default pool alone oversubscribes it several times over, and the
+/// guest CPU thread — which transforms the geometry the workers shade —
+/// pays for the context switches. One fewer worker on a four-logical-CPU
+/// host (a desktop i3's two cores with hyperthreading) leaves the guest
+/// CPU and the display a core to land on. An explicit `[graphics]
+/// threads` is never reduced.
+pub fn auto_graphics_threads(default: usize, host_cpus: usize) -> usize {
+    let default = default.max(1);
+    if host_cpus <= 2 {
+        1
+    } else if host_cpus <= 4 {
+        default.saturating_sub(1).max(1)
+    } else {
+        default
+    }
+}
+
 impl Default for Jitv2Config {
     fn default() -> Self {
-        Self { threads: default_jitv2_threads(), compile: JitCompile::default(), cache: false, cache_dir: String::new() }
+        Self { threads: default_jitv2_threads(), compile: JitCompile::default(), intrun: DEFAULT_JITV2_INTRUN, cache: false, cache_dir: String::new() }
     }
 }
 
@@ -1723,7 +1780,17 @@ impl Jitv2Config {
     /// `IRIS_JIT_CACHE_DIR`; false and blank leave the environment's values
     /// alone, as in `DebugConfig::apply_env`. The directory can only be given
     /// before the cache first looks it up; a later one is reported and ignored.
+    ///
+    /// `[jitv2] intrun` is applied to the codegen's run length here too,
+    /// on every machine start (so iris-gui's Stop/Start picks up an edit),
+    /// unless `IRIS_JIT_INTRUN` is set in the environment — the env var
+    /// seeds the same knob at first compile and wins over the config file,
+    /// so a shell-level override beats a saved machine setting.
     pub fn apply_env(&self) {
+        #[cfg(feature = "jitv2")]
+        if iris_env::JIT_INTRUN.get().is_none() {
+            crate::cpu::jitv2::codegen::Codegen::set_interrupt_run(self.intrun);
+        }
         if self.cache {
             iris_env::JIT_CACHE.set(true);
         }
@@ -1983,6 +2050,7 @@ pub struct VinoConfig {
     pub standard: VinoStandard,
     /// The host camera to open, for `VinoSource::Camera`.
     pub camera_index: u32,
+    pub fit: crate::dev::camera::Fit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3147,6 +3215,15 @@ impl MachineConfig {
         self.fuel.usb_input = false;
     }
 
+    /// Whether `raster = "auto"` means the GPU for this machine, where the
+    /// front end can show a GPU raster's frames: every board in it that has
+    /// a GPU raster is an IMPACT or a VPro. Newport stays on the CPU, which
+    /// is as fast for its 2D work.
+    pub fn auto_raster_prefers_gpu(&self) -> bool {
+        let boards = self.gpu_raster_boards();
+        self.graphics.raster == RasterUnit::Auto && !boards.is_empty() && boards.iter().all(|b| b.is_impact() || b.is_vpro())
+    }
+
     /// The configured boards whose raster can run on the GPU (Newport,
     /// IMPACT, VPro): the machine's board and every other board entry.
     fn gpu_raster_boards(&self) -> Vec<GraphicsBoard> {
@@ -3170,12 +3247,14 @@ impl MachineConfig {
     /// per-frame readback unless `gpu_present = "readback"` asks for it.
     pub(crate) fn validate_gpu_raster_gate(&self) -> Result<(), String> {
         let boards = self.gpu_raster_boards();
+        // With `auto` it says how the frames are shown where the front end
+        // takes the GPU, and is unused where it does not.
         if self.graphics.gpu_present.is_some()
-            && (boards.is_empty() || self.graphics.raster != RasterUnit::Wgpu)
+            && (boards.is_empty() || self.graphics.raster == RasterUnit::Cpu)
         {
             return Err(
                 "graphics.gpu_present applies only to a Newport, IMPACT or VPro board \
-                 with graphics.raster = \"wgpu\""
+                 with graphics.raster = \"wgpu\" or \"auto\""
                     .into(),
             );
         }
@@ -3642,6 +3721,11 @@ impl MachineConfig {
                 "jitv2.threads must be at least 1 — 0 would silently degrade to no compile threads, everything sticky-fails to compile forever".into(),
             );
         }
+        if !(1..=MAX_JITV2_INTRUN).contains(&self.jitv2.intrun) {
+            return Err(format!(
+                "jitv2.intrun must be from 1 to {MAX_JITV2_INTRUN} — how many guest instructions share one interrupt check in compiled code (1 = every instruction, the lowest-latency setting)",
+            ));
+        }
         if self.jitv2.compile == JitCompile::Sync {
             if cfg!(feature = "lightning") {
                 return Err("jitv2.compile = \"sync\" is not available in a `lightning` build, which always compiles on the pool".into());
@@ -3721,7 +3805,7 @@ impl MachineConfig {
         match self.port_device("video") {
             Some(DeviceModel::Camera(c)) => {
                 let (source, camera_index) = c.end().expect("camera: parse and set_vino build a valid backend");
-                VinoConfig { source, standard: c.standard, camera_index }
+                VinoConfig { source, standard: c.standard, camera_index, fit: c.fit }
             }
             _ => VinoConfig::default(),
         }
@@ -3735,7 +3819,7 @@ impl MachineConfig {
             VinoSource::Black => "black".into(),
             VinoSource::Off => return self.set_port_device("video", None),
         };
-        self.set_port_device("video", Some(DeviceModel::Camera(CameraDevice { backend, standard: vino.standard, ..Default::default() })));
+        self.set_port_device("video", Some(DeviceModel::Camera(CameraDevice { backend, standard: vino.standard, fit: vino.fit })));
     }
 
     /// The sound port the machine's host output is set at: its sound chip's `audio`, else its first ICE1724 card's.
@@ -3857,6 +3941,11 @@ pub struct Cli {
     /// One CPU only.
     #[arg(long = "jitv2-compile", value_name = "MODE")]
     pub jitv2_compile: Option<JitCompile>,
+
+    /// Guest instructions per interrupt check in compiled code (default 1:
+    /// every instruction; see jitv2.intrun)
+    #[arg(long = "jitv2-intrun", value_name = "N")]
+    pub jitv2_intrun: Option<u32>,
 
     /// SCSI ID 1 image path (HDD)
     #[arg(long)]
@@ -3994,7 +4083,7 @@ pub struct Cli {
     #[arg(long = "graphics", alias = "board", alias = "graphics-board", value_name = "BOARD", hide = true)]
     pub graphics: Option<String>,
 
-    /// Where the raster unit runs: `cpu` (default) or `wgpu` (the host GPU through wgpu compute; needs a build with the `wgpu` feature).
+    /// Where the raster unit runs: `cpu` (default), `wgpu` (the host GPU through wgpu compute; needs a build with the `wgpu` feature) or `auto` (the front end chooses; `cpu` here).
     #[arg(long = "raster", value_name = "UNIT")]
     pub raster: Option<RasterUnit>,
 
@@ -4173,6 +4262,7 @@ impl Cli {
         // After `--machine`, which can change the CPU count.
         cfg.settle_jitv2_threads();
         if let Some(m) = self.jitv2_compile { cfg.jitv2.compile = m; }
+        if let Some(n) = self.jitv2_intrun { cfg.jitv2.intrun = n; }
 
         for (id, p, cdrom, discs) in [
             (1, &self.scsi1, false, &vec![]), (2, &self.scsi2, false, &vec![]), (3, &self.scsi3, false, &vec![]),
@@ -4511,6 +4601,10 @@ mod export_tests {
         cfg.graphics.gpu_present = Some(WgpuPresent::Readback);
         let error = cfg.validate().unwrap_err();
         assert!(error.contains("applies only"), "{error}");
+        // With the choice left to the front end it is kept for where the
+        // GPU is taken, and the machine still builds where it is not.
+        cfg.graphics.raster = RasterUnit::Auto;
+        cfg.validate_gpu_raster_gate().expect("auto takes gpu_present");
         // A board with no GPU raster.
         cfg.graphics.raster = RasterUnit::Wgpu;
         cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Extreme)));
@@ -4595,14 +4689,16 @@ newport_mode = \"readback\"
             cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
             cfg.graphics.raster = RasterUnit::Wgpu;
             cfg.renderer = UiRenderer::Wgpu;
-            for backend in ["metal", "gl"] {
-                cfg.graphics.gpu_backend = backend.into();
-                let error = cfg.validate_gpu_raster_gate().unwrap_err();
-                if cfg!(feature = "wgpu") {
-                    assert!(error.contains("only validated Vulkan and D3D12"), "{board:?}: {error}");
-                } else {
-                    assert!(error.contains("wgpu feature"), "{error}");
-                }
+            cfg.graphics.gpu_backend = "gl".into();
+            let error = cfg.validate_gpu_raster_gate().unwrap_err();
+            if cfg!(feature = "wgpu") {
+                assert!(error.contains("only validated Vulkan, D3D12 and Metal"), "{board:?}: {error}");
+            } else {
+                assert!(error.contains("wgpu feature"), "{error}");
+            }
+            if cfg!(feature = "wgpu") {
+                cfg.graphics.gpu_backend = "metal".into();
+                assert!(cfg.validate_gpu_raster_gate().is_ok(), "{board:?} on Metal");
             }
         }
     }
@@ -4892,6 +4988,30 @@ newport_mode = \"readback\"
         assert!(auto_jitv2_threads(4, 4).1.contains("device threads"), "{}", auto_jitv2_threads(4, 4).1);
     }
 
+    /// The auto raster size has to fit the host too: the board's own
+    /// threads, the guest CPU and the refresh thread are runnable beside
+    /// the workers, so a small host sheds one worker (four logical CPUs,
+    /// as a desktop i3 has) or all but one (two logical CPUs). An explicit
+    /// `[graphics] threads` is never reduced.
+    #[test]
+    fn the_auto_graphics_size_fits_the_host() {
+        assert_eq!(auto_graphics_threads(2, 16), 2);
+        assert_eq!(auto_graphics_threads(3, 16), 3);
+        assert_eq!(auto_graphics_threads(3, 5), 3);
+        assert_eq!(auto_graphics_threads(2, 4), 1);
+        assert_eq!(auto_graphics_threads(3, 4), 2);
+        assert_eq!(auto_graphics_threads(3, 3), 2);
+        assert_eq!(auto_graphics_threads(2, 2), 1);
+        assert_eq!(auto_graphics_threads(3, 1), 1);
+        assert_eq!(auto_graphics_threads(1, 4), 1);
+        assert_eq!(auto_graphics_threads(0, 4), 1);
+
+        let mut cfg = MachineConfig::default();
+        cfg.graphics.threads = Some(3);
+        assert_eq!(cfg.graphics.threads(2), 3, "an explicit count wins over the auto size");
+        assert_eq!(cfg.graphics_threads(), 3);
+    }
+
     /// An explicitly set pool size wins over the auto size, and says so.
     #[test]
     fn an_explicit_pool_size_wins_and_says_so() {
@@ -4924,6 +5044,80 @@ newport_mode = \"readback\"
             .expect("parse flags");
         assert_eq!(cli.jitv2_compile, Some(JitCompile::Sync));
         assert!(Cli::try_parse_from(["iris", "--jitv2-compile", "never"]).is_err());
+    }
+
+    #[test]
+    fn jitv2_intrun_defaults_to_every_instruction_and_reads_from_toml_and_the_command_line() {
+        let parse = |t: &str| MachineConfig::parse_toml(t).expect("parse");
+        assert_eq!(parse("").jitv2.intrun, 1);
+        assert_eq!(parse("[jitv2]\nintrun = 8\n").jitv2.intrun, 8);
+        assert_eq!(parse("[jitv2]\nintrun = 32\n").jitv2.intrun, MAX_JITV2_INTRUN);
+
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["iris", "--jitv2-intrun", "2"]).expect("parse flags");
+        assert_eq!(cli.apply(parse("")).jitv2.intrun, 2);
+        let cli = Cli::try_parse_from(["iris", "--jitv2-intrun", "1"]).expect("parse flags");
+        assert_eq!(cli.apply(parse("[jitv2]\nintrun = 32\n")).jitv2.intrun, 1, "the command line wins over the file");
+    }
+
+    #[test]
+    fn jitv2_intrun_out_of_range_is_refused_not_clamped() {
+        // Like an explicit pool size of 0: the value reaches validate()
+        // untouched, and validate refuses it rather than the setter
+        // silently clamping a user's saved setting.
+        for bad in [0, MAX_JITV2_INTRUN + 1] {
+            let mut cfg = MachineConfig::default();
+            cfg.devices.clear();
+            cfg.jitv2.intrun = bad;
+            let err = cfg.validate().unwrap_err();
+            assert!(err.contains("jitv2.intrun"), "{err}");
+        }
+        let mut cfg = MachineConfig::default();
+        cfg.devices.clear();
+        cfg.jitv2.intrun = 1;
+        cfg.validate().expect("intrun 1 (check every instruction) is valid");
+    }
+
+    #[test]
+    fn jitv2_intrun_serializes_only_when_not_the_default() {
+        let mut cfg = MachineConfig::default();
+        cfg.devices.clear();
+        let text = cfg.to_toml(Dump::Full).expect("write");
+        assert!(!text.contains("intrun"), "the default run length stays out of the file:\n{text}");
+        cfg.jitv2.intrun = 8;
+        let text = cfg.to_toml(Dump::Full).expect("write");
+        assert!(text.contains("intrun = 8"), "a non-default run length is written:\n{text}");
+        let back = MachineConfig::parse_toml(&text).expect("reparse");
+        assert_eq!(back.jitv2.intrun, 8, "and reads back");
+        let minimal = cfg.to_toml(Dump::Minimal).expect("write minimal");
+        assert!(minimal.contains("intrun = 8"), "minimal dump keeps a non-default too:\n{minimal}");
+    }
+
+    /// `[jitv2] intrun` reaches the codegen at machine start, unless the
+    /// env var is set (then the env seed wins and the config value is not
+    /// applied over it).
+    #[test]
+    #[cfg(feature = "jitv2")]
+    fn jitv2_intrun_applies_to_codegen_unless_the_env_var_is_set() {
+        if iris_env::JIT_INTRUN.get().is_some() {
+            return; // the env seed owns the knob in this process
+        }
+        let mut cfg = MachineConfig::default();
+        cfg.jitv2.intrun = 3;
+        cfg.jitv2.apply_env();
+        assert_eq!(crate::cpu::jitv2::codegen::Codegen::interrupt_run(), 3);
+        // Restore the process default for other tests in this binary.
+        crate::cpu::jitv2::codegen::Codegen::set_interrupt_run(DEFAULT_JITV2_INTRUN);
+    }
+
+    /// The config defaults are copies of iris-cpu's: the two crates cannot
+    /// share one constant (iris-cpu sits below the config), so pin the
+    /// agreement here under the feature that builds both.
+    #[test]
+    #[cfg(feature = "jitv2")]
+    fn jitv2_intrun_constants_agree_with_codegen() {
+        assert_eq!(DEFAULT_JITV2_INTRUN, crate::cpu::jitv2::codegen::DEFAULT_INTERRUPT_RUN);
+        assert_eq!(MAX_JITV2_INTRUN, crate::cpu::jitv2::codegen::MAX_INTERRUPT_RUN);
     }
 
     #[test]
@@ -5236,6 +5430,15 @@ newport_mode = \"readback\"
         assert!(!indy.has_second_head());
         indy.set_dual_head(true);
         assert!(indy.has_second_head());
+        // The second head sits beside the Indy's own Newport, which is still placed (by default) and still the main board.
+        let placed = DevicePlacement::new(&indy).unwrap();
+        assert_eq!(placed.board().map(|b| b.model), Some(GraphicsBoard::Newport), "the Indy keeps its own board");
+        assert_eq!(placed.graphics().map(|at| at.to_string()).as_deref(), Some("gfx"));
+        assert_eq!(placed.heads().count(), 1);
+        assert_eq!(indy.graphics_board(), Some(GraphicsBoard::Newport));
+        // Changing the main board leaves the second head where it is.
+        indy.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
+        assert!(indy.dual_head());
     }
 
     #[test]
@@ -5300,6 +5503,18 @@ newport_mode = \"readback\"
         assert!(e.contains("[origin2000]") && e.contains("reads [origin200]"), "{e}");
         let e = ip27_config("octane_ip30", "[onyx2]\nflash = \"f\"\n").validate().unwrap_err();
         assert!(e.contains("[onyx2]") && e.contains("octane_ip30"), "{e}");
+    }
+
+    /// Every machine's processors fit the per-CPU tables: a profile's node
+    /// board limit times the most nodes a machine has.
+    #[test]
+    fn every_profile_fits_the_cpu_limit() {
+        for p in MachineProfile::ALL {
+            let cpus = usize::from(p.max_cpus());
+            assert!(cpus <= crate::sn::MAX_NODE_CPUS, "{p:?}");
+            assert!(cpus * crate::sn::MAX_NODES <= crate::traits::MAX_CPUS, "{p:?}");
+        }
+        assert!(usize::from(MachineProfile::OctaneIp30.max_cpus()) <= crate::dev::heart::HEART_CPUS);
     }
 
     /// The deskside tables take one or two node boards; the refusal names the table.

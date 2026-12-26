@@ -28,6 +28,8 @@ pub enum DeviceModel {
     Nvme(NvmeConfig),
     /// An XIO option board: the PCI shoehorn or the Octane's PCI module.
     XioBoard(crate::dev::xio_pci::Kind),
+    /// The OCTANE Personal Video board, in an XIO slot.
+    PersonalVideo,
     /// A DEC 21154 PCI-to-PCI bridge in a slot, with one slot behind it.
     PciBridge,
     Ice1724,
@@ -135,6 +137,7 @@ pub const DEVICE_TYPES: &[DeviceTypeSpec] = &[
     DeviceTypeSpec { name: "daynaport", family: DeviceFamily::Scsi, keys: &["mac", "subnet"], parse: scsi_target, slots: None },
     DeviceTypeSpec { name: "pci_cage", family: DeviceFamily::Cage, keys: &[], parse: |_, _| Ok(DeviceModel::XioBoard(Kind::Cage)), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "PCI module", CAGE_SLOTS)) },
     DeviceTypeSpec { name: "pci_shoehorn", family: DeviceFamily::Xio, keys: &[], parse: |_, _| Ok(DeviceModel::XioBoard(Kind::Shoehorn)), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "PCI shoehorn", SHOEHORN_SLOTS)) },
+    DeviceTypeSpec { name: crate::dev::evo::NAME, family: DeviceFamily::Xio, keys: &[], parse: |_, _| Ok(DeviceModel::PersonalVideo), slots: Some(|_, at, s| open_slot(s, &format!("{at}/video"), &[DeviceFamily::Video], &[])) },
     // One slot behind it, device 0, where iris has always put a card.
     DeviceTypeSpec { name: "pci_bridge", family: DeviceFamily::Pci, keys: &[], parse: |_, _| Ok(DeviceModel::PciBridge), slots: Some(|_, at, s| pci_bus_slots(s, &at.pci(0).to_string(), "pci bridge", &[(0, MachineSlotKind::PCI_SLOT, None)])) },
     DeviceTypeSpec { name: "ice1724", family: DeviceFamily::Pci, keys: &[], parse: |_, _| Ok(DeviceModel::Ice1724), slots: Some(|_, at, s| open_slot(s, &format!("{at}/audio"), &[DeviceFamily::Audio], &[])) },
@@ -172,7 +175,7 @@ pub const DEVICE_TYPES: &[DeviceTypeSpec] = &[
         slots: None,
     },
     DeviceTypeSpec { name: "net", family: DeviceFamily::Net, keys: &["backend", "mac"], parse: |_, o| options(o).and_then(|n: NetDevice| n.check().map(|_| DeviceModel::Net(n))), slots: None },
-    DeviceTypeSpec { name: "camera", family: DeviceFamily::Video, keys: &["backend", "standard"], parse: |_, o| options(o).and_then(|c: CameraDevice| c.end().map(|_| DeviceModel::Camera(c))), slots: None },
+    DeviceTypeSpec { name: "camera", family: DeviceFamily::Video, keys: &["backend", "standard", "fit"], parse: |_, o| options(o).and_then(|c: CameraDevice| c.end().map(|_| DeviceModel::Camera(c))), slots: None },
     DeviceTypeSpec { name: "audio", family: DeviceFamily::Audio, keys: &["backend", "prebuf_ms", "latency_ms", "channels", "input_file"], parse: |_, o| options(o).and_then(|a: AudioDevice| a.config().map(|_| DeviceModel::Audio(a))), slots: None },
     DeviceTypeSpec { name: "serial", family: DeviceFamily::Serial, keys: &["backend"], parse: serial_device, slots: None },
     DeviceTypeSpec { name: "hostserial", family: DeviceFamily::Serial, keys: &["path"], parse: serial_device, slots: None },
@@ -241,6 +244,7 @@ impl DeviceModel {
             },
             DeviceModel::Nvme(_) => "nvme",
             DeviceModel::XioBoard(kind) => kind.name(),
+            DeviceModel::PersonalVideo => crate::dev::evo::NAME,
             DeviceModel::PciBridge => "pci_bridge",
             DeviceModel::Ice1724 => "ice1724",
             DeviceModel::Qla2200 => "qla2200",
@@ -314,7 +318,7 @@ impl DeviceModel {
             DeviceModel::Net(d) => changed(d, keys),
             DeviceModel::Camera(d) => changed(d, keys),
             DeviceModel::Audio(d) => changed(d, keys),
-            DeviceModel::XioBoard(_) | DeviceModel::PciBridge | DeviceModel::Ice1724 | DeviceModel::Qla2200 | DeviceModel::Ultra64 | DeviceModel::Empty | DeviceModel::Keyboard => toml::Table::new(),
+            DeviceModel::XioBoard(_) | DeviceModel::PersonalVideo | DeviceModel::PciBridge | DeviceModel::Ice1724 | DeviceModel::Qla2200 | DeviceModel::Ultra64 | DeviceModel::Empty | DeviceModel::Keyboard => toml::Table::new(),
         }
     }
 }

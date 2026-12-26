@@ -50,7 +50,7 @@ use crate::dev::ioc3::{ByteBus, Ioc3, Ioc3Board};
 use crate::dev::isp1040::Isp1040;
 use crate::dev::node_flash::{self, FlashValues, NodeFlash};
 use crate::dev::prom_image;
-use crate::dev::serial_host::CiSerialBackend;
+use crate::dev::serial_host::{CiSerialBackend, ConsoleKeys};
 use crate::dev::battery_clock::YearBase;
 use crate::dev::timekeeper::Timekeeper;
 use crate::dev::w1;
@@ -261,10 +261,10 @@ pub fn machine(
     for (node, spec) in nodes.iter().zip(&specs) {
         let mut cpus = Vec::new();
         for slice in 0..usize::from(spec.hub.cpus) {
-            let cpu = build_cpu(cfg, spec, node, slice, &memory, &timers, smp)?;
+            let cpu = build_cpu(cfg, spec, node, slice, &memory, &timers, smp, world.parking())?;
             // The Hub publishes its lines straight into the processor's
             // interrupt word, which `Drop` lets go of before the processor goes.
-            node.chip.pi.set_cpu_interrupts(slice, cpu.interrupts_ptr());
+            node.chip.pi.set_cpu_interrupts(slice, cpu.irq());
             cpu.register_locks();
             cpus.push(cpu);
         }
@@ -310,7 +310,7 @@ pub fn machine(
     })
 }
 
-/// `smp` when the board carries more than one node: the processors then
+/// `parking` is the machine's (`World::parking`). `smp` when the board carries more than one node: the processors then
 /// share memory, and a store-conditional has to be a compare-and-swap.
 fn build_cpu(
     cfg: &MachineConfig,
@@ -320,6 +320,7 @@ fn build_cpu(
     memory: &Arc<crate::memory_map::MemoryMap>,
     timers: &Arc<TimerManager>,
     smp: bool,
+    parking: &Arc<crate::cpu::smp::Parking>,
 ) -> Result<Arc<dyn CpuDevice>, String> {
     let physical = node.chip.decode.physical();
     let cached: Arc<dyn BusDevice> = physical.clone();
@@ -330,7 +331,7 @@ fn build_cpu(
     use crate::cpu::build::{build, CpuSpec};
     let cpu = build(CpuSpec {
         ids: (cfg.machine.prid, cfg.machine.fpu_prid),
-        ..CpuSpec::sn(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp)
+        ..CpuSpec::sn(bus, cached, memory, module, timers, count_hz, node.first_cpu + slice, smp, parking.clone())
     });
     crate::cpu::connect_cpu(&physical, &*cpu, true)?;
     Ok(cpu)
@@ -441,7 +442,8 @@ pub(crate) fn pci_devices(
     ioc3.connect_superio(pci);
 
     let console = cfg.ci.then(|| Arc::new(CiSerialBackend::new()));
-    let serial = |board, n| crate::dev::serial_dev::connect(cfg, name, board, n, console.as_ref(), None);
+    let keys = Arc::new(ConsoleKeys::default());
+    let serial = |board, n| crate::dev::serial_dev::connect(cfg, name, board, n, console.as_ref(), None, Some(&keys));
     ioc3.set_serial_backend(0, serial("IOC3 A", 1)?);
     ioc3.set_serial_backend(1, serial("IOC3 B", 2)?);
 
@@ -496,6 +498,7 @@ pub(crate) fn pci_devices(
         ps2,
         flush_nvram: Box::new(move || flush.flush_nvram()),
         console,
+        keys,
         attach_net: Box::new(move |link| eth.attach(link)),
         disks: Box::new(move |f| f(&disk_scsi.iter().map(|c| c.bus()).collect::<Vec<_>>())),
         disc_changer,

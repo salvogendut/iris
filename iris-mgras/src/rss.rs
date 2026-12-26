@@ -23,7 +23,7 @@
 //! (by PIO through the character registers, or by DMA).
 
 use super::fixed;
-use super::pixmem::{Buffer, Kind, PixMem};
+use super::pixmem::{Buffer, Kind, PixMem, WORD_MASK};
 use super::plain::{RegMap, Slot};
 use super::te1::{self, reg as te_reg, tex_env, Sampler, Te1, ITER_ONE, TEXMODE1_ENABLE};
 use serde::{Deserialize, Serialize};
@@ -2272,6 +2272,7 @@ impl Rss {
             return true;
         }
         let smp = (t.tex != 0).then(|| self.te.sampler(&self.regs));
+        let fogp = (t.fog != 0).then(|| self.fog_params());
         for j in t.j0..t.j1 {
             if self.own_mask != 0 && !self.owns_row(self.to_fb(0, j).1) {
                 continue;
@@ -2283,22 +2284,27 @@ impl Rss {
             // Polygon stipple: 32 rows in the device space, window y mod 32,
             // the most significant bit at window x mod 32 = 0.
             let stip_row = (t.stipple != 0).then(|| self.device.get(POLY_STIPPLE_RAM + (j & 31) as u32));
+            // Plane values stepped across the row instead of multiplied
+            // per pixel: wrapping adds, so the values are fixed::at's.
+            let di0 = i0.wrapping_sub(t.xs_i);
+            let mut acc_c = t.cplanes.map(|p| fixed::at(p, di0, dj));
+            let mut acc_t = t.tp.map(|p| fixed::at64(p, di0, dj));
+            let mut acc_z = fixed::zat(t.zp, di0, dj);
             for i in i0..i1 {
-                if let Some(row) = stip_row {
-                    if (row >> (31 - (i & 31))) & 1 == 0 {
-                        continue;
+                let stippled = stip_row.is_some_and(|row| (row >> (31 - (i & 31))) & 1 == 0);
+                if !stippled {
+                    let mut rgba = acc_c;
+                    if let Some(smp) = &smp {
+                        rgba = self.textured(acc_t, t.tp.map(|p| [p[1], p[2]]), smp, rgba);
                     }
+                    if let Some(fp) = fogp {
+                        rgba = self.fogged(rgba, acc_z.wrapping_add(t.zp[1].wrapping_mul(fog_pair_offset(i) as i64)), fp);
+                    }
+                    self.gl_fragment(i, j, rgba, acc_z);
                 }
-                let di = i.wrapping_sub(t.xs_i);
-                let mut rgba = t.cplanes.map(|p| fixed::at(p, di, dj));
-                if let Some(smp) = &smp {
-                    let v = t.tp.map(|p| fixed::at64(p, di, dj));
-                    rgba = self.textured(v, t.tp.map(|p| [p[1], p[2]]), smp, rgba);
-                }
-                if t.fog != 0 {
-                    rgba = self.fogged(rgba, fixed::zat(t.zp, di + fog_pair_offset(i), dj));
-                }
-                self.gl_fragment(i, j, rgba, fixed::zat(t.zp, di, dj));
+                acc_c = std::array::from_fn(|k| acc_c[k].wrapping_add(t.cplanes[k][1]));
+                acc_t = std::array::from_fn(|k| acc_t[k].wrapping_add(t.tp[k][1]));
+                acc_z = acc_z.wrapping_add(t.zp[1]);
             }
         }
         true
@@ -2430,23 +2436,33 @@ impl Rss {
             fixed::deriv(dy(d[0], s), y, n, smp.ls),
             fixed::deriv(dy(d[1], t), y, n, smp.lt),
         );
-        let mode1 = self.reg(te_reg::TEXMODE1);
+        let mode1 = smp.mode1;
         let mut texel = smp.sample(&self.te, s, t, lambda);
         if mode1 & te1::TEXMODE1_LUT != 0 {
             texel = te1::tex_lut(mode1, &self.tex_lut, texel);
         }
-        tex_env(mode1, self.reg(te_reg::TXENV_RG), self.reg(te_reg::TXENV_B), rgba, texel)
+        tex_env(mode1, smp.env_rg, smp.env_b, rgba, texel)
+    }
+
+    /// The fog registers a primitive's fragments share, read once:
+    /// (FOG_IDX_K, FOG_IDX_B, the fog colour's components).
+    fn fog_params(&self) -> (u32, u32, [i32; 3]) {
+        let (rg, b) = (self.reg(reg::FOG_RG), self.reg(reg::FOG_B));
+        (
+            self.reg(reg::FOG_IDX_K),
+            self.reg(reg::FOG_IDX_B),
+            [fixed::field12(rg), fixed::field12(rg >> 12), fixed::field12(b)],
+        )
     }
 
     /// Fog applied to a fragment whose fog depth (`fog_pair_offset`) is
     /// the z.12 `z`: the factor from the table (`fog_factor`) toward the fog
-    /// colour (FOG_RG / FOG_B), alpha kept.
-    fn fogged(&self, rgba: [i32; 4], z: i64) -> [i32; 4] {
+    /// colour (FOG_RG / FOG_B), alpha kept. `params` is `fog_params()`.
+    fn fogged(&self, rgba: [i32; 4], z: i64, params: (u32, u32, [i32; 3])) -> [i32; 4] {
         use fixed::{mul, ONE};
+        let (k, b, fc) = params;
         let d = fixed::zbuf(z) as u32;
-        let f = fog_factor(d, self.reg(reg::FOG_IDX_K), self.reg(reg::FOG_IDX_B), |w| self.reg(reg::FOG_LUT + w));
-        let (rg, b) = (self.reg(reg::FOG_RG), self.reg(reg::FOG_B));
-        let fc = [fixed::field12(rg), fixed::field12(rg >> 12), fixed::field12(b)];
+        let f = fog_factor(d, k, b, |w| self.reg(reg::FOG_LUT + w));
         [0, 1, 2, 3].map(|k| if k < 3 { mul(f, rgba[k]).wrapping_add(mul(ONE - f, fc[k])) } else { rgba[3] })
     }
 
@@ -2478,6 +2494,7 @@ impl Rss {
             return true;
         }
         let smp = (l.tex != 0).then(|| self.te.sampler(&self.regs));
+        let fogp = (l.fog != 0).then(|| self.fog_params());
         let mut p = l.p0;
         // Pixels along the line since the first (colour and fog steps).
         let mut k = 0i32;
@@ -2495,9 +2512,9 @@ impl Rss {
                     let v = [0, 1, 2].map(|c| l.tbase[c].wrapping_add(l.tstep[c].wrapping_mul(k as i64)));
                     rgba = self.textured(v, l.tstep.map(|d| [d, 0]), smp, rgba);
                 }
-                if l.fog != 0 {
+                if let Some(fp) = fogp {
                     let kf = k.wrapping_add(fog_pair_offset(p).wrapping_mul(l.dir)) as i64;
-                    rgba = self.fogged(rgba, l.zbase.wrapping_add(l.zstep.wrapping_mul(kf)));
+                    rgba = self.fogged(rgba, l.zbase.wrapping_add(l.zstep.wrapping_mul(kf)), fp);
                 }
                 for q in q0..q0.wrapping_add(l.width) {
                     let (wx, wy) = if l.xmajor != 0 { (p, q) } else { (q, p) };
@@ -2732,14 +2749,137 @@ impl Rss {
         self.put_in36(b, ux as i32, uy as i32, v, back);
     }
 
+    /// `fill` by row runs when every pixel would store the same plain
+    /// value through `put`: no logic op, full plane masks, Wide buffers
+    /// (and put's second buffer), the whole block on screen with no clip
+    /// or cid test. Anything else returns false and the per-pixel loop
+    /// runs. The value and masks are put_in's, read once.
+    fn fill_span(&mut self, b: &Block, pp1: u32) -> bool {
+        let field = draw_buffer(pp1);
+        // A logic op other than copy reads the destination; copy (and no
+        // op) store the value under the width mask put_in applies.
+        let logic = pp1 & PP1_LOGIC_OP_ENABLE != 0;
+        if field == DRAW_CID || (logic && (pp1 >> 26) & 0xF != 3) {
+            return false;
+        }
+        if cid_match(self.reg(reg::PP1WINMODE)) != 0 || self.reg(reg::CLIP_MODE) != 0 {
+            return false;
+        }
+        let buf = self.target();
+        if buf.kind != Kind::Wide || Pair::of(pp1).is_some() {
+            return false;
+        }
+        // The stored value and plane masks, per buffer (back selects
+        // LSBSA/LSBSB): put_in's for ordinary modes, put_in36's 36-bit
+        // ones for deep36. `deep` picks the u64 merge in the span stores.
+        let deep = self.deep36();
+        let (v, mask_a, mask_b): (u64, u64, u64) = if deep {
+            let v = if self.reg(reg::FILLMODE) & FILL_FAST != 0 {
+                pack36([0, 1, 2].map(|k| self.reg(reg::FILL_COLOR_R + k) & 0xFFF))
+            } else {
+                rgb36_from8(b.color)
+            };
+            let m36 = |back: bool| {
+                (self.reg(if back { reg::COLORMASKLSBSB } else { reg::COLORMASKLSBSA }) as u64)
+                    | (((self.reg(reg::COLORMASKMSBS) & 0xF) as u64) << 32)
+            };
+            (v, m36(draws_b(field)), m36(true))
+        } else {
+            let ci = ci_pixtype(pp1);
+            let v0 = if ci { (b.color & 0xFFF) * 0x1001 } else { b.color };
+            // put_in's width mask under an enabled copy op (its MAX for
+            // pixel type 2, 24 bits otherwise; pair types never reach here).
+            let v = if logic && (pp1 >> 8) & 7 != 2 { v0 & 0xFF_FFFF } else { v0 } as u64;
+            let mask_of = |lsb: u32| -> u64 {
+                if (pp1 >> 8) & 7 == 2 {
+                    lsb as u64
+                } else if ci {
+                    (lsb & 0xFF_FFFF) as u64
+                } else {
+                    u64::MAX
+                }
+            };
+            (
+                v,
+                mask_of(if draws_b(field) { self.reg(reg::COLORMASKLSBSB) } else { self.reg(reg::COLORMASKLSBSA) }),
+                mask_of(self.reg(reg::COLORMASKLSBSB)),
+            )
+        };
+        // The second buffer put() would also write (back=true there).
+        let buf2 = if draws_a_and_b(field) && !(rgb12_pair(pp1) || ci_pixtype(pp1)) {
+            match self.second_buffer() {
+                Some(p) => {
+                    let b2 = Buffer::new(p, Kind::Wide, self.reg(reg::DRBSIZE));
+                    (b2 != buf).then_some(b2)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        // The whole block on screen: to_fb is monotonic per axis, so the
+        // corners bound it.
+        let (fx0, fy0) = self.block_px(b, 0, 0);
+        let (fx1, fy1) = self.block_px(b, b.cols() - 1, b.rows() - 1);
+        if fx0.min(fx1) < 0 || fx0.max(fx1) >= WIDTH as i32 || fy0.min(fy1) < 0 || fy0.max(fy1) >= HEIGHT as i32 {
+            return false;
+        }
+        let tile_w = super::pixmem::TILE_W as i32;
+        for row in 0..b.rows() {
+            let (x_start, y) = self.block_px(b, 0, row);
+            if self.own_mask != 0 && !self.owns_row(y) {
+                continue;
+            }
+            let x_end = self.block_px(b, b.cols() - 1, row).0;
+            let mut x = x_start.min(x_end);
+            let mut rem = b.cols() as u32;
+            while rem > 0 {
+                let seg = rem.min((tile_w - x % tile_w) as u32);
+                if deep {
+                    if mask_a >= WORD_MASK {
+                        self.mem.put_span_wide(&buf, x as u32, y as u32, seg, v);
+                    } else {
+                        self.mem.put_span_wide_merged(&buf, x as u32, y as u32, seg, v, mask_a);
+                    }
+                } else if mask_a >= 0xFFFF_FFFF {
+                    self.mem.put_span_wide(&buf, x as u32, y as u32, seg, v);
+                } else {
+                    self.mem.put_span_wide_masked(&buf, x as u32, y as u32, seg, v, mask_a);
+                }
+                if let Some(b2) = &buf2 {
+                    if deep {
+                        if mask_b >= WORD_MASK {
+                            self.mem.put_span_wide(b2, x as u32, y as u32, seg, v);
+                        } else {
+                            self.mem.put_span_wide_merged(b2, x as u32, y as u32, seg, v, mask_b);
+                        }
+                    } else if mask_b >= 0xFFFF_FFFF {
+                        self.mem.put_span_wide(b2, x as u32, y as u32, seg, v);
+                    } else {
+                        self.mem.put_span_wide_masked(b2, x as u32, y as u32, seg, v, mask_b);
+                    }
+                }
+                x += seg as i32;
+                rem -= seg;
+            }
+        }
+        true
+    }
+
     fn fill(&mut self, b: &Block) {
         #[cfg(feature = "wgpu")]
         if let Some(g) = self.gpu.get() {
             g.fill(self, b);
             return;
         }
-        // 12:12:12 fast fills keep the fill colour's twelve bits.
         let pp1 = self.reg(reg::PP1FILLMODE);
+        // Row runs first: for the plain and masked cases fill_span covers
+        // (deep36 included) a memset beats the JIT's per-pixel loop.
+        if self.fill_span(b, pp1) {
+            return;
+        }
+        // 12:12:12 fast fills keep the fill colour's twelve bits (b.color
+        // has eight).
         if self.deep36() && !self.draws_overlay() && self.reg(reg::FILLMODE) & FILL_FAST != 0 {
             let v = pack36([0, 1, 2].map(|k| self.reg(reg::FILL_COLOR_R + k) & 0xFFF));
             for row in 0..b.rows() {
@@ -3358,6 +3498,37 @@ mod tests {
         r.write(reg::BLOCKXYENDI, x1 << 16 | y1, true);
     }
 
+    /// Fill-rate of the interpreter block fill: full-screen fills through
+    /// the register path, the way the X server's rects arrive.
+    /// `cargo test --release -p iris-mgras --lib bench_block_fill -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_block_fill() {
+        for (label, mode, mask) in [("ci12", 0x0C00_4504, 0xFFF), ("rgba8", 3 << 26 | 0x2204, u32::MAX)] {
+            let mut r = x_server();
+            r.write(reg::PP1FILLMODE, mode, false);
+            r.write(reg::COLORMASKLSBSA, mask, false);
+            r.write(reg::COLORMASKLSBSB, mask, false);
+            r.write(reg::FILL_COLOR_R, 0x123, false);
+            // Warm up, then time fills of the visible 1280x1024 window
+            // (the X setup's origin maps window rows 0..1024 to screen
+            // rows 1023..0).
+            block(&mut r, 0, 0, 1279, 1023);
+            let reps = 80;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                block(&mut r, 0, 0, 1279, 1023);
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "bench_block_fill {label}: {:.2} Mpix/s ({} fills of 1280x1024 in {:.2}s)",
+                reps as f64 * 1280.0 * 1024.0 / dt / 1e6,
+                reps,
+                dt
+            );
+        }
+    }
+
     /// The integer edge walk (`edge_bound`) gives the span bounds the f64
     /// walk gave, `ceil(x + s (yref - j - 0.5) - 0.5)`, for positions on
     /// the s.8 grid (every position the bias leaves within +-16383 pixels)
@@ -3875,6 +4046,38 @@ mod tests {
         r.write(reg::FILL_COLOR_R, 0xFF0, false);
         block(&mut r, 3, 3, 3, 3);
         assert_eq!(r.mem.get(&main_buffer(), 3, y as u32) & 0xFF_FFFF, 0x78_45FF);
+    }
+
+    /// A 12:12:12 fast fill keeps all twelve bits of its colour whether or
+    /// not the window is clipped, by a screen mask, the clipping ids or the
+    /// edge of the screen.
+    #[test]
+    fn rgb36_fast_fill_keeps_twelve_bits_when_clipped() {
+        let deep = |r: &mut Rss| {
+            #[cfg(feature = "gr4-jit")]
+            {
+                r.jit.mode = super::super::rss_jit::MODE_SYNC;
+            }
+            r.write(reg::PP1FILLMODE, 0x0C00_6304, false);
+            r.write(reg::FILLMODE, FILL_FAST, false);
+            for (k, c) in [0x123u32, 0x456, 0x789].iter().enumerate() {
+                r.write(reg::FILL_COLOR_R + k as u32, *c, false);
+            }
+            r.write(reg::COLORMASKLSBSA, u32::MAX, false);
+            r.write(reg::COLORMASKMSBS, 0xF, false);
+        };
+        let at = |r: &Rss, x: u32| unpack36(r.mem.get(&main_buffer(), x, (SCREEN_H - 1 - 3) as u32));
+        let mut r = x_server();
+        deep(&mut r);
+        r.write(reg::CLIP_X, 4 << 16 | 6, false);
+        r.write(reg::CLIP_Y, (SCREEN_H - 1) as u32, false);
+        r.write(reg::CLIP_MODE, 0x11, false);
+        block(&mut r, 0, 3, 9, 3);
+        assert_eq!([3, 4, 6, 7].map(|x| at(&r, x)), [[0; 3], [0x123, 0x456, 0x789], [0x123, 0x456, 0x789], [0; 3]], "screen mask");
+        let mut r = x_server();
+        deep(&mut r);
+        block(&mut r, WIDTH as u32 - 2, 3, WIDTH as u32 + 5, 3);
+        assert_eq!(at(&r, WIDTH as u32 - 1), [0x123, 0x456, 0x789], "edge of the screen");
     }
 
     /// Dithered 12-bit pairs: a grey of 0x7F (7.5 in 4 bits) splits evenly

@@ -134,6 +134,54 @@ More storage goes on an option board in a spare XIO slot (a `pci_shoehorn` or
 an [NVMe controller](nvme.md) (`type = "nvme"`), or a
 [Fibre Channel adapter](fibre-channel.md) with a loop of disks (`type = "qla2200"`).
 
+## Personal Video
+
+The OCTANE Personal Video option board ("EVO") goes in a spare XIO slot:
+
+```toml
+[[devices]]
+type = "personal_video"
+at = "slot_b"
+```
+
+Install the `evo` base product from the **OCTANE Personal Video for IRIX
+6.5** CD. For IRIX 6.5.30, also open `dist/unbundled` on the second 6.5.30
+overlay disc for the `evo_6530m` update. If `inst` reports a missing base
+product, add the Personal Video CD as a distribution before installing.
+Rebuild the guest kernel and reboot. Check for `Personal Video: unit 1,
+revision 2.0` in `hinv`. With `/usr/etc/videod` running, `vlinfo` lists the
+board's video sources, drains and controls.
+
+A `camera` entry at the board's `video` slot is what its inputs see:
+
+```toml
+[[devices]]
+type = "camera"
+at = "slot_b/video"
+backend = "webcam:0"     # host camera 0; or "test_pattern", "black"
+standard = "ntsc"        # or "pal"
+fit = "letterbox"        # keep a 16:9 picture's shape; the default stretches it
+```
+
+The host camera is on only while something in IRIX captures, and for five
+seconds after. Then, in IRIX, as root:
+
+```
+/usr/etc/videod &               # or once: chkconfig videod on, and reboot
+vidtomem -v 2 -f picture        # one frame, to picture-00000.rgb
+videoin                         # live, in a window
+```
+
+Node 2 is the analog input. Nodes 0 and 1, the digital ones, show the same
+picture. Every packing SGI documents for the board works, as do zoom and
+clipping. With a PAL source, set the board's timing to 625 lines in IRIX too.
+
+Not modelled: video out, capturing the screen (its node shows the camera), and
+the input's brightness, contrast and colour controls.
+
+`--log evo` traces the board's registers. What is modelled, and what the model is
+based on, is described at the top of `src/dev/evo.rs` and `src/dev/evo_vgi1.rs`.
+
 ## Shared directory and virtio-serial
 
 The onboard Bridge has four free PCI devices (4 to 7). iris uses 5 to 7 for virtio devices

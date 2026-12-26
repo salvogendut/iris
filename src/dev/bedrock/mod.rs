@@ -359,10 +359,10 @@ impl Bedrock {
     /// Where CPU `cpu`'s IP2..IP6 go: Cause bits 10-14 of its interrupt word, from its slot. The
     /// word must outlive every publishing thread: stop them, call [`Self::clear_cpu_interrupts`],
     /// then free it.
-    pub fn set_cpu_interrupts(&self, cpu: usize, word: *const AtomicU64) {
+    pub fn set_cpu_interrupts(&self, cpu: usize, irq: crate::cpu::smp::CpuIrq) {
         if let Some((interface, slot)) = self.processors.slot_of(cpu) {
             let pi = &self.pi[usize::from(interface)];
-            pi.set_word(slot, word);
+            pi.set_word(slot, irq.word, Some(&irq.parking));
             pi.publish(&self.levels);
         }
     }
@@ -371,7 +371,7 @@ impl Bedrock {
     pub fn clear_cpu_interrupts(&self) {
         for pi in &self.pi {
             for slot in 0..2 {
-                pi.set_word(slot, std::ptr::null());
+                pi.set_word(slot, std::ptr::null(), None);
             }
         }
     }
@@ -601,9 +601,10 @@ fn load_option(v: &toml::Value, key: &str) -> Result<Option<u64>, String> {
 /// RAM. MD's directory, protection and check-byte stores are sparse and hold only what software
 /// wrote, so they travel in MD's table rather than in lists of their own.
 impl crate::sn::NodeSnapshot for Bedrock {
-    /// A chip joined to a peer refuses: the far node's link state is not saved yet.
+    /// Nothing refuses: a vector request runs inside the store that launches it, and what the
+    /// decode derives from both ends is rebuilt by each end's load.
     fn snapshot_refusal(&self) -> Option<String> {
-        self.decode.connected().then(|| format!("{}: a Bedrock with a NUMAlink peer cannot be saved yet", self.name))
+        None
     }
 
     fn save_node(&self) -> toml::Value {

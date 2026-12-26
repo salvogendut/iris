@@ -225,7 +225,7 @@ impl O2Machine {
         );
         // The first UART is the console unless `machine.console` names the second.
         let ci_serial = cfg.ci.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        let serial = |board, n| crate::dev::serial_dev::connect(cfg, "O2", board, n, ci_serial.as_ref(), None);
+        let serial = |board, n| crate::dev::serial_dev::connect(cfg, "O2", board, n, ci_serial.as_ref(), None, None);
         bus.mace.com0.set_backend(serial("MACE UART 0", 1)?);
         bus.mace.com1.set_backend(serial("MACE UART 1", 2)?);
         // The Ethernet on the NAT gateway `[network]` describes (`mode =
@@ -250,9 +250,9 @@ impl O2Machine {
         let cpu_mhz = (count_hz as f64 * 2.0 / 1e6).round().max(1.0) as u32;
         let boot = Arc::new(BootState::new());
         let memory = Arc::new(crate::ip32::memory_map());
-        let cpu: Arc<dyn CpuDevice> =
-            Self::build_cpu(part, memory.clone(), sysad, &timer_manager, arcs_fpu, count_hz, boot.clone(), (cfg.machine.prid, cfg.machine.fpu_prid, cfg.clock_ec()?), cfg.perf.sgiemu_optimizations);
         let world = Arc::new(crate::cpu::smp::World::new());
+        let cpu: Arc<dyn CpuDevice> =
+            Self::build_cpu(part, memory.clone(), sysad, &timer_manager, arcs_fpu, count_hz, boot.clone(), (cfg.machine.prid, cfg.machine.fpu_prid, cfg.clock_ec()?), cfg.perf.sgiemu_optimizations, world.parking().clone());
         world.set_slots(vec![cpu.park_slot()]);
         bus.ram.set_world(world.clone());
         // The CPU's pool flushes through this world too: a CPU belongs to one.
@@ -371,7 +371,7 @@ impl O2Machine {
 
     #[allow(clippy::too_many_arguments)]
     fn build_cpu(part: &'static crate::cpu::parts::Part, memory: Arc<crate::memory_map::MemoryMap>, sysad: Arc<dyn BusDevice>, tm: &Arc<TimerManager>, arcs_fpu: bool, count_hz: u64, boot: Arc<BootState>,
-                    ids: (Option<u32>, Option<u32>, Option<u32>), sgiemu_optimizations: bool) -> Arc<dyn CpuDevice> {
+                    ids: (Option<u32>, Option<u32>, Option<u32>), sgiemu_optimizations: bool, parking: Arc<crate::cpu::smp::Parking>) -> Arc<dyn CpuDevice> {
         let tm = tm.clone();
         crate::cpu::build::build(crate::cpu::build::CpuSpec {
             sgiemu_optimizations,
@@ -435,7 +435,7 @@ impl O2Machine {
                     }
                 }
             })),
-            ..crate::cpu::build::CpuSpec::new(part, sysad, memory)
+            ..crate::cpu::build::CpuSpec::new(part, sysad, memory, parking)
         })
     }
 

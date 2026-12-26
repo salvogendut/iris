@@ -102,6 +102,14 @@ impl CodeKey {
     }
 }
 
+/// Most CPUs one machine can have: the size of every per-CPU table and the
+/// width of the per-CPU bit masks (`smp::Parking`), one `u64` each. A machine
+/// holds fewer: each profile's own limit (its node boards' sockets times its
+/// node count, HEART's four processor ports) is at most this. Snapshots save
+/// per-CPU lists at the machine's own CPU count, so raising this changes no
+/// snapshot format.
+pub const MAX_CPUS: usize = 64;
+
 /// The page compiled code is kept and invalidated by, and the granularity of
 /// the per-page generation counters memory keeps for it. JIT v2 keys pages by
 /// PFN at this size (`jitv2::PAGE_SIZE`).
@@ -168,6 +176,17 @@ impl Default for CodeBank {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// What a CACHE instruction made a two-way secondary cache let go of; see
+/// [`BusDevice::secondary_invalidated`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondaryInvalidate {
+    /// The line holding this physical address, if it is held.
+    Hit(u64),
+    /// Whatever `way` (0 or 1) holds at `index`, a byte offset into a way of
+    /// `way_size` bytes.
+    Index { index: u64, way: u8, way_size: u64 },
 }
 
 /// Unified bus device interface supporting 8/16/32/64-bit accesses.
@@ -269,6 +288,11 @@ pub trait BusDevice: Send + Sync {
         }
         BUS_OK
     }
+
+    /// The CPU's secondary cache in front of this bus invalidated a line. For
+    /// a bus that holds cached lines itself, since the cache models keep no
+    /// data that differs from the bus; nothing to do for any other.
+    fn secondary_invalidated(&self, _what: SecondaryInvalidate) {}
 
     /// Return a pointer directly into the device's backing store at `addr`.
     /// `addr` must be 8-byte aligned. The pointer is valid for the lifetime of `&self`.
@@ -403,6 +427,7 @@ impl<T: BusDevice + ?Sized> BusDevice for std::sync::Arc<T> {
     #[inline(always)] fn cas64(&self, addr: u64, old: u64, new: u64) -> Option<bool> { (**self).cas64(addr, old, new) }
     #[inline(always)] fn write64_masked(&self, addr: u64, val: u64, mask: u64) -> u32 { (**self).write64_masked(addr, val, mask) }
     #[inline(always)] fn write_narrow_from(&self, addr: u64, size: usize, gpr: u64) -> u32 { (**self).write_narrow_from(addr, size, gpr) }
+    #[inline(always)] fn secondary_invalidated(&self, what: SecondaryInvalidate) { (**self).secondary_invalidated(what) }
     #[cfg(feature = "jitv2")]
     #[inline(always)] fn gen_ptr(&self, addr: u64) -> *const std::sync::atomic::AtomicU64 { (**self).gen_ptr(addr) }
     #[cfg(feature = "jitv2")]
@@ -427,6 +452,7 @@ impl DmaStatus {
     pub fn eox(self)     -> bool { self.0 & Self::EOX        != 0 }
     pub fn irq(self)     -> bool { self.0 & Self::IRQ        != 0 }
     pub fn not_active(self) -> bool { self.0 & Self::NOT_ACTIVE != 0 }
+    pub fn overflow(self) -> bool { self.0 & Self::OVERFLOW != 0 }
     pub fn refused(self) -> bool { self.0 & (Self::NOT_ACTIVE | Self::OVERFLOW) != 0 }
 }
 
@@ -447,6 +473,47 @@ pub trait DmaClient: Send + Sync {
     /// store it as a signed 24-bit word, while others pack two samples.
     fn write_audio_sample(&self, sample: u16) -> DmaStatus {
         self.write(u32::from(sample), false)
+    }
+
+    /// Read up to `out.len()` units in one call, each unit's low byte going
+    /// to `out` (the unit is a byte on the channels that call this: the
+    /// WD33C93A's SCSI data phase and the SEEQ's frames). Returns how many
+    /// units were read and the last unit's status, or `None` when the first
+    /// unit gave none, as [`read`](Self::read) does. Stops after a unit
+    /// whose status has EOP, EOX, OVERFLOW or NOT_ACTIVE, so a caller sees
+    /// every stop the scalar loop would pause on. The default is that loop;
+    /// a channel that can copy a run with one lock held and one bus copy
+    /// overrides it.
+    fn read_bulk(&self, out: &mut [u8]) -> Option<(usize, DmaStatus)> {
+        let mut n = 0;
+        let mut st = DmaStatus::ok();
+        while n < out.len() {
+            let Some((v, s)) = self.read() else { break };
+            out[n] = v as u8;
+            n += 1;
+            st = s;
+            if s.eop() || s.eox() || s.overflow() { break; }
+        }
+        (n > 0).then_some((n, st))
+    }
+    /// Write `data`'s bytes to the DMA channel in one call. `eop_on_last`
+    /// raises `eop` on the last byte of `data` only. Returns how many bytes
+    /// were accepted (a NOT_ACTIVE unit is not accepted; an OVERFLOW or EOX
+    /// unit is) and the last unit's status. NOT_ACTIVE says that the unit
+    /// after the counted ones was refused, so it can come with a count above
+    /// 0: advance by the count first. Stops after an EOX or OVERFLOW
+    /// unit, as the scalar loop's caller would pause there. The default is
+    /// that loop; a channel that can copy a run under one lock overrides it.
+    fn write_bulk(&self, data: &[u8], eop_on_last: bool) -> (usize, DmaStatus) {
+        let mut n = 0;
+        let mut st = DmaStatus::ok();
+        while n < data.len() {
+            st = self.write(data[n] as u32, eop_on_last && n + 1 == data.len());
+            if st.not_active() { break; }
+            n += 1;
+            if st.eox() || st.overflow() { break; }
+        }
+        (n, st)
     }
     /// How far the device may read ahead of the guest: `Some(n)` when the
     /// guest is polling this channel's position and the device has read `n`

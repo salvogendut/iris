@@ -38,8 +38,6 @@ pub(crate) const ODYSSEY_POOL_THREAD: &str = "odyssey-pool";
 
 /// Slots in the ring.
 const RING: usize = 1 << 14;
-/// How long a thread spins before it yields or sleeps.
-const SPINS: u32 = 2000;
 /// How long an idle worker spins for a tile before it sleeps.
 const IDLE_SPINS: u32 = 200;
 
@@ -331,14 +329,11 @@ impl QuadRing {
             }
             if let Some(t) = self.ready.pop() {
                 self.run_tile(t);
+                spins = 0;
                 continue;
             }
-            spins += 1;
-            if spins < SPINS {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            spins = spins.saturating_add(1);
+            iris_base::sync::worker_wait_step(spins);
         }
     }
 

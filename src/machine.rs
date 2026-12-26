@@ -341,7 +341,7 @@ impl Machine {
         let tag = if guinness { "Indy" } else { "Indigo2" };
         let serial_log = crate::dev::serial_host::open_log(&cfg, tag);
         let ci_serial = ci_enabled.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        let serial = |board, n| crate::dev::serial_dev::connect(&cfg, tag, board, n, ci_serial.as_ref(), serial_log.as_ref());
+        let serial = |board, n| crate::dev::serial_dev::connect(&cfg, tag, board, n, ci_serial.as_ref(), serial_log.as_ref(), None);
         ioc.scc().set_backend_b(serial("SCC channel B", 1)?);
         ioc.scc().set_backend_a(serial("SCC channel A", 2)?);
         ioc.set_heartbeat(heartbeat.clone());
@@ -676,7 +676,7 @@ impl Machine {
             crate::config::VinoSource::Camera => {
                 {
                     let idx = vino.camera_index;
-                    match crate::dev::camera::CameraSource::new_with_index(standard, idx) {
+                    match crate::dev::camera::CameraSource::with_field_size(standard, idx, standard.field_size(), vino.fit) {
                         Ok(c)  => Some(Arc::new(c)),
                         Err(e) => {
                             eprintln!("VINO: camera {} unavailable ({}); using black source", idx, e);
@@ -743,7 +743,7 @@ impl Machine {
             }),
             // Default symbol maps, if they exist.
             symbol_maps: &["prom.map", "unix.map"],
-            ..crate::cpu::build::CpuSpec::new(cfg_cpu_model, sysad.clone(), memory.clone())
+            ..crate::cpu::build::CpuSpec::new(cfg_cpu_model, sysad.clone(), memory.clone(), world.parking().clone())
         });
 
         // The developer status bar shows the CPU's Count rate.
@@ -756,7 +756,7 @@ impl Machine {
         // Connect CPU to MC and IOC for signaling
         let cpu_device: Arc<dyn Device> = cpu.clone().as_device();
         mc.set_cpu(Arc::downgrade(&cpu_device));
-        ioc.set_interrupts(cpu.interrupts_ptr());
+        ioc.set_interrupts(cpu.irq());
 
         // ppmem: the CPU's cache and the JIT read RAM through a cached view of
         // the window that is the CPU's own, so what the cache holds stays out
@@ -804,7 +804,7 @@ impl Machine {
             }
         }
         hpc3.scsi().set_cpu_cycles(cpu.cycles_ptr());
-        hpc3.seeq().set_cpu_cycles(cpu.cycles_ptr());
+        hpc3.seeq().set_cpu_cycles(cpu.cycles_ptr(), world.parking().clone());
         #[cfg(feature = "ci_clock")]
         timer_manager.clock().set_cpu_cycles(cpu.cycles_ptr());
 
@@ -2095,7 +2095,7 @@ mod production_newport_wgpu_tests {
     }
 
     #[test]
-    #[ignore = "requires a validated Vulkan or D3D12 adapter"]
+    #[ignore = "requires a validated Vulkan, D3D12 or Metal adapter"]
     fn production_dual_head_wgpu_shares_device_and_restarts_idempotently() {
         let nv = TempPath::dir("newport-production-nv");
         let nv_dir = nv.to_path_buf();
@@ -2118,7 +2118,9 @@ mod production_newport_wgpu_tests {
                 machine.restart_peripherals();
                 for rex in [&primary, &secondary] {
                     assert!(rex.processor_thread.lock().is_some());
-                    assert!(rex.refresh_thread.lock().is_some());
+                    // Retraces come from the display heads' shared refresh
+                    // thread, which a started head is on.
+                    assert!(rex.head.is_active());
                 }
                 machine.stop();
             })
@@ -2128,7 +2130,7 @@ mod production_newport_wgpu_tests {
     }
 
     #[test]
-    #[ignore = "requires a validated Vulkan or D3D12 adapter"]
+    #[ignore = "requires a validated Vulkan, D3D12 or Metal adapter"]
     fn production_readback_mode_raises_frontend_capture_timeout() {
         let nv = TempPath::dir("newport-readback-nv");
         let nv_dir = nv.to_path_buf();

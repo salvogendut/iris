@@ -4328,6 +4328,15 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         }
     }
 
+    /// An unaligned load or store accesses its aligned unit, but a fault reports the
+    /// effective address in BadVAddr, as the R4000 does.
+    fn finish_unaligned(&mut self, status: ExecStatus, virt_addr: u64) -> ExecStatus {
+        if status & EXEC_IS_EXCEPTION != 0 && status & EXEC_IS_CACHE_ERR == 0 {
+            self.core.cp0_badvaddr = virt_addr;
+        }
+        self.finish_status(status)
+    }
+
     /// `fetchverify`, interpreter half: compare the cached decoded word
     /// against what memory holds at `pc`.
     ///
@@ -7121,7 +7130,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, result as i32 as i64 as u64);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7167,7 +7176,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, value);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7193,7 +7202,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let half      = (virt_addr & 4) as usize; // 0 = upper dword half, 4 = lower
         let dw_shift  = (4 - half) << 3;          // 32 for upper half, 0 for lower
         let status = self.write_data64_masked(aligned8, (word_val as u64) << dw_shift, (word_mask as u64) << dw_shift);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
     // SWR - Store Word Right
@@ -7218,7 +7227,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let half      = (virt_addr & 4) as usize; // 0 = upper dword half, 4 = lower
         let dw_shift  = (4 - half) << 3;          // 32 for upper half, 0 for lower
         let status = self.write_data64_masked(aligned8, (word_val as u64) << dw_shift, (word_mask as u64) << dw_shift);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
     // LDL - Load Doubleword Left (MIPS III)
@@ -7247,7 +7256,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, result);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7277,7 +7286,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
                 self.core.write_gpr(rt_reg, result);
                 self.handle_exec_complete()
             }
-            Err(status) => self.finish_status(status)
+            Err(status) => self.finish_unaligned(status, virt_addr)
         }
     }
 
@@ -7298,7 +7307,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let value = rt_val >> shift;
 
         let status = self.write_data64_masked(aligned_addr, value, mask);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
     // SDR - Store Doubleword Right (MIPS III)
@@ -7318,7 +7327,7 @@ va={:#018x} phys={:#010x} (code pfn {:#x}, page {:#010x}, word {}/{})",
         let value = rt_val << shift;
 
         let status = self.write_data64_masked(aligned_addr, value, mask);
-        self.finish_status(status)
+        self.finish_unaligned(status, virt_addr)
     }
 
 
@@ -10817,7 +10826,8 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> MipsCpu<T, C> {
         let ppmem_bitmap_ptr = executor_arc.lock().ppmem_bitmap_ptr();
         #[cfg(feature = "jitv2")]
         executor_arc.lock().install_jit_hooks();
-        let park = Arc::new(crate::smp::ParkSlot::new(cpu_id, interrupts_ptr));
+        let parking = executor_arc.lock().core.parking.clone();
+        let park = Arc::new(crate::smp::ParkSlot::new(cpu_id, interrupts_ptr, parking));
         // This CPU's own compile pool stops it the way a shared pool stops
         // several: by parking it, and taking turns with the CPU's own flushes.
         // Halting it instead joins the CPU thread, which may itself be joining
@@ -11605,7 +11615,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                     guard.batch_hook = Some(hook);
                 }
                 #[cfg(feature = "idle-pause")]
-                if crate::idle_park::idle_park_enabled() {
+                if guard.core.parking.enabled() {
                     let decision = idle_state.update(&guard.core);
                     let parked = matches!(decision, crate::idle_park::IdleDecision::Park);
                     match decision {
@@ -11636,7 +11646,7 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
                     // knows the signature, the wake-ups run compiled.
                     #[cfg(feature = "jitv2")]
                     if guard.jitv2_dispatch_enabled {
-                        probe_next = if probing { idle_state.probe_done(parked) } else { idle_state.wants_probe() }
+                        probe_next = if probing { idle_state.probe_done(&guard.core, parked) } else { idle_state.wants_probe() }
                             || (parked && !idle_state.knows_compiled_idle());
                     }
                     #[cfg(not(feature = "jitv2"))]
@@ -11673,14 +11683,14 @@ impl<T: Tlb + Send + 'static, C: CpuModel + Send + 'static> Device for MipsCpu<T
             Signal::Reset(_soft) => {
                 interrupts.fetch_or(SOFT_RESET_BIT, Ordering::SeqCst);
                 #[cfg(feature = "idle-pause")]
-                crate::idle_park::wake();
+                self.park.parking().wake();
             }
             Signal::Interrupt(line, active) => {
                 let mask = 1u64 << (line + 8);
                 if active {
                     interrupts.fetch_or(mask, Ordering::SeqCst);
                     #[cfg(feature = "idle-pause")]
-                    crate::idle_park::wake();
+                    self.park.parking().wake();
                 } else {
                     interrupts.fetch_and(!mask, Ordering::SeqCst);
                 }
@@ -11723,6 +11733,11 @@ pub trait CpuDevice: Device + Resettable + Saveable + Send + Sync {
     fn set_symbol_table(&self, table: Arc<Mutex<crate::mips_dis::SymbolTable>>);
     fn cycles_ptr(&self) -> crate::traits::CyclesPtr;
     fn interrupts_ptr(&self) -> *const AtomicU64;
+    /// The interrupt word and the machine's parking, for a device that
+    /// raises this CPU's lines.
+    fn irq(&self) -> crate::smp::CpuIrq {
+        crate::smp::CpuIrq { word: self.interrupts_ptr(), parking: self.park_slot().parking().clone() }
+    }
     /// ppmem: the executor's inline `ppmem_bitmap` field, for
     /// `PpMemSpace::add_cached_view`.
     fn ppmem_bitmap_ptr(&self) -> *mut u64;

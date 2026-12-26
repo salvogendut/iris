@@ -385,6 +385,7 @@ impl Tiles {
             self.refs[h as usize] -= 1;
             self.held = None;
         }
+        let mut spins = 0u32;
         let i = loop {
             self.retire();
             match self.refs.iter().position(|&r| r == 0) {
@@ -392,7 +393,8 @@ impl Tiles {
                 None => {
                     self.stats.waits += 1;
                     self.working();
-                    std::thread::yield_now();
+                    spins = spins.saturating_add(1);
+                    iris_base::sync::worker_wait_step(spins);
                 }
             }
         };
@@ -425,10 +427,12 @@ impl Tiles {
         }
         self.retire();
         let mut waited = false;
+        let mut spins = 0u32;
         while self.head - self.tail > self.mask || (self.inflight > 0 && self.over_budget()) {
             waited = true;
             self.working();
-            std::thread::yield_now();
+            spins = spins.saturating_add(1);
+            iris_base::sync::worker_wait_step(spins);
             self.retire();
         }
         self.stats.waits += waited as u64;
@@ -489,10 +493,12 @@ impl Tiles {
     pub fn drain(&mut self) -> Result<(), Poisoned> {
         self.stats.drains += 1;
         self.stats.busy_drains += (self.queued() > 0) as u64;
+        let mut spins = 0u32;
         while self.tail < self.head {
             self.working();
             self.retire();
-            std::thread::yield_now();
+            spins = spins.saturating_add(1);
+            iris_base::sync::worker_wait_step(spins);
         }
         if self.is_poisoned() {
             Err(Poisoned)

@@ -153,8 +153,6 @@ const MAX_RECS: usize = 513 * 513;
 /// The coverage ring: one entry per block of an antialiased line.
 const COV_RING: usize = 1 << 16;
 const MAX_COVS: usize = block::ACC_BLOCKS;
-/// How long a waiting thread spins before it yields.
-const SPINS: u32 = 2000;
 /// How long an idle worker looks for a bin before it sleeps. Waking a
 /// sleeper costs the raster thread a system call; the guest draws a little
 /// and comes back, over and over, so a worker waits for it a while.
@@ -464,14 +462,11 @@ impl Pool {
                 return;
             }
             if self.help(mem) {
+                spins = 0;
                 continue;
             }
-            spins += 1;
-            if spins < SPINS {
-                std::hint::spin_loop();
-            } else {
-                std::thread::yield_now();
-            }
+            spins = spins.saturating_add(1);
+            iris_base::sync::worker_wait_step(spins);
         }
     }
 
