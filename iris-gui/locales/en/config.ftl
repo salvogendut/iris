@@ -65,6 +65,8 @@ config-jit-threads = JIT compile threads
 config-jit-threads-tip = Threads that compile guest code in the background.
 config-jit-threads-auto = Automatic
 config-jit-threads-auto-tip = One compile thread per guest CPU, at most four, capped by the host's usable CPUs. Untick to set a number.
+config-jit-intrun = JIT interrupt checks
+config-jit-intrun-tip = How many guest instructions share one interrupt check in compiled code. 1, the default, checks at every instruction. A higher number, such as 8, can run faster on a host with few cores, and takes interrupts up to that many instructions late.
 config-jit-cache = Keep compiled code between runs
 config-jit-cache-tip =
 config-jit-cache-dir = JIT cache folder
@@ -117,10 +119,7 @@ config-rtc-seconds = Seconds
 # $time is a date and time such as "2001-05-17 09:30:00".
 config-rtc-preview = Guest clock starts at { $time } UTC
 config-rtc-at = Guest clock starts at
-config-rtc-at-help =
-    In UTC, as the machine's clock chip keeps it. It is held as a shift from the host clock rather than a
-    fixed moment, so a date eighteen years back stays eighteen years back tomorrow. IRIX setting the time
-    itself still works, and a machine that has set its own clock keeps that instead.
+config-rtc-at-help = In UTC, as the machine's clock chip keeps it. It is held as a shift from the host clock rather than a fixed moment, so a date eighteen years back stays eighteen years back tomorrow. IRIX setting the time itself still works, and a machine that has set its own clock keeps that instead.
 config-rtc-utc = UTC
 config-rtc-reset = Use the host clock
 config-rtc-already-host = The guest clock already starts at the host's time.

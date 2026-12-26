@@ -253,6 +253,7 @@ pub trait BusDevice: Send + Sync {
     fn write_narrow_from(&self, addr, size, gpr) -> u32 // uncached SB/SH with the whole register
     fn cas32 / cas64                                   // SC on memory the ppmem window does not reach
     fn describe_fault(&self, addr, size) -> Option<String> // why a failed access failed, for the log
+    fn secondary_invalidated(&self, what)              // the CPU's L2 let a line go; for a bus that holds cached lines (IP30's flash)
     fn mem_ptr(&self, addr: u64) -> Option<*const u64>; // direct backing store, for RAM
     fn gen_ptr(&self, addr: u64) -> *const AtomicU64;  // jitv2 page generation counter
     fn code_page(&self, addr: u64) -> Option<CodePage>; // jitv2: which bank's page this is (see section 8)
@@ -726,6 +727,22 @@ one `Physical`. `iris-base/src/smp.rs` holds what they share:
   (`share_jitv2`, `attach_pool`), and a CPU built without one (in a test) gets
   a world of one (`World::solo`, in `MipsCpu::new`), so its pool's flushes and
   its own take turns the same way.
+- **Idle parking belongs to the machine.** Each `World` owns a `Parking`: the
+  parked CPU threads, the bit-per-CPU masks the idle detector shares (parked,
+  seen, idle, kicked), its statistics for `idle status` and the `idle on|off`
+  switch. CPUs get it through `CpuSpec::parking` and keep it in
+  `MipsCore::parking`; a device that raises a CPU's lines gets it with the
+  word, as a `CpuIrq` (`CpuDevice::irq`), and wakes through it after setting a
+  bit. Build a machine's `World` before its CPUs: `World::set_slots` refuses a
+  CPU built with another parking, whose wakes would go astray. Two machines in
+  one process (the GUI, parallel tests) therefore never wake or count each
+  other's CPUs.
+- **How many CPUs.** `traits::MAX_CPUS` (64) sizes every per-CPU table and is
+  the width of the parking masks. A machine allows fewer: its profile's
+  processors per node board (`MachineProfile::max_cpus`, at most
+  `sn::MAX_NODE_CPUS`) times its nodes (`sn::MAX_NODES`), and HEART its own
+  four (`heart::HEART_CPUS`). Snapshots save per-CPU lists at the length they
+  need, so the limit is not part of any snapshot format.
 
 The monitor reaches CPUs through `CpuMonitor` (`iris-cpu/src/cpu_monitor.rs`), on
 every machine: it routes each command and the commands themselves live in
@@ -1325,7 +1342,7 @@ GPU-generated active-tile dispatch, 1,024 state slots and three reusable sets.
 These are replay measurements, not representative IRIX application timing.
 
 Production activation accepts `[graphics] raster = "wgpu"` only in a `wgpu`
-build and initially only when the resolved backend is Vulkan or D3D12. Direct
+build and only when the resolved backend is Vulkan, D3D12 or Metal. Direct
 mode requires a visible same-device wgpu presenter and fails startup rather
 than falling back to GL or CPU raster. Explicit readback compatibility is
 fixed at startup and allows a two-second fresh-frame request because its first
@@ -1356,10 +1373,12 @@ VPro's.
 The front end runs every draw inside its submit and appends one *record*
 per primitive (a triangle's setup, a quad it shaded itself, a clear's
 rectangle, a row of pixels of an image put) to a *batch*, with the state
-each was issued under in a *slot*; a batch is two dispatches. The bin pass
-runs one workgroup per 32x32 coarse tile: it finds, in workgroup memory,
-the primitives whose boxes touch the coarse tile and then each of its
-sixteen 8x8 tiles, and writes every busy tile's primitives as one run of
+each was issued under in a *slot*; a batch is a bin pass and a raster pass.
+The bin pass is two dispatches. In the first, one lane per primitive sets
+the primitive's bit in the mask of every 64x64 coarse tile its box touches.
+The second runs one workgroup per coarse tile, one lane for each of its
+sixty-four 8x8 tiles: it takes the coarse tile's mask (leaving zeroes for
+the next batch), and each lane writes its tile's primitives as one run of
 indices, in record order, into a shared list, with the tile's entry
 (tile, first, count) on the busy list. The raster pass runs one workgroup
 per busy tile that walks its run and stores pixels itself. Order per pixel

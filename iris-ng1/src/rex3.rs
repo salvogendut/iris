@@ -1920,6 +1920,15 @@ impl Rex3 {
         Ok(Snapshot { epoch: status.accepted.epoch.value(), workload: status.workload, board, traffic })
     }
 
+    /// Whether a wgpu resident batch is open (its flush age is running):
+    /// the processor thread's park backstop only needs to stay short
+    /// while one is.
+    #[cfg(feature = "wgpu")]
+    fn resident_batch_pending(&self) -> bool {
+        if !self.resident_frame.is_active() { return false; }
+        matches!(&*self.raster.lock(), RasterMode::Resident(r) if r.batch_pending())
+    }
+
     #[cfg(feature = "wgpu")]
     fn flush_resident_if_due(&self) {
         if !self.resident_frame.is_active() { return; }
@@ -3161,10 +3170,14 @@ impl Rex3 {
         let mut since_age_check = 0u32;
         // Whether the ring was found empty and the thread has lingered once.
         let mut lingered = false;
+        // Parks since the last entry.
+        const SHORT_PARKS: u32 = 10;
+        let mut idle_parks = 0u32;
         loop {
             if let Some((addr, val)) = self.gfifo.peek() {
                 backoff.reset();
                 lingered = false;
+                idle_parks = 0;
 
                 #[cfg(feature = "wgpu")]
                 if addr == GFIFO_RESIDENT_FRAME {
@@ -3271,22 +3284,33 @@ impl Rex3 {
                 // CPU at ~100%. Tests leak their Rex3 and its processor thread,
                 // so spinning ones also starve a CI runner.
                 if backoff.is_completed() {
-                    // A batch still young waits through the park below (at
-                    // most 2 ms) and goes on a later pass, once it is due.
+                    // A batch still young waits through the park below and
+                    // goes on a later pass, once it is due.
                     #[cfg(feature = "wgpu")]
-                    {
+                    let batch_open = {
                         self.flush_resident_if_due();
                         self.poll_resident_device_health();
-                    }
+                        self.resident_batch_pending()
+                    };
+                    #[cfg(not(feature = "wgpu"))]
+                    let batch_open = false;
+                    // The push and the check below have no fence between
+                    // their store and their load (one per push would cost the
+                    // guest), so a push that lands just as the thread parks
+                    // can go unseen until the backstop. While the guest is
+                    // drawing that happens, so the first parks after an entry
+                    // are 2 ms; a FIFO idle for longer waits 50 ms.
+                    idle_parks = idle_parks.saturating_add(1);
+                    let backstop = std::time::Duration::from_millis(if batch_open || idle_parks <= SHORT_PARKS { 2 } else { 50 });
                     // Set parked BEFORE the final emptiness re-check so a racing
                     // gfifo_push either (a) is seen by the peek below, or (b) sees
                     // parked=true and unparks us — the unpark token makes
-                    // park_timeout return immediately, so no wakeup is lost. The
-                    // 2ms timeout is only a backstop; a missed unpark costs latency,
-                    // never correctness.
+                    // park_timeout return immediately. The timeout is the
+                    // backstop for the push both miss (above): it costs
+                    // latency, never correctness.
                     self.processor_parked.store(true, Ordering::Release);
                     if self.gfifo.peek().is_none() && self.running.load(Ordering::Relaxed) {
-                        thread::park_timeout(std::time::Duration::from_millis(2));
+                        thread::park_timeout(backstop);
                     }
                     self.processor_parked.store(false, Ordering::Release);
                     backoff.reset();

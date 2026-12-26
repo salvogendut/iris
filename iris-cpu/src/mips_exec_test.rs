@@ -7820,6 +7820,24 @@ mod tests {
         (r, out)
     }
 
+    /// An unaligned load or store that misses the TLB reports its effective address.
+    #[test]
+    fn unaligned_faults_report_the_effective_address() {
+        use crate::mips_tlb::MipsTlb;
+        std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+            let (mut exec, _mem) = create_executor_with_tlb(MipsTlb::default());
+            exec.core.cp0_status &= !crate::mips_core::STATUS_ERL;
+            for op in [OP_LWL, OP_LWR, OP_SWL, OP_SWR, OP_LDL, OP_LDR, OP_SDL, OP_SDR] {
+                exec.core.cp0_status &= !crate::mips_core::STATUS_EXL;
+                exec.resync_privilege_state();
+                exec.core.write_gpr(2, 0x0043_0fec);
+                let st = exec.exec(make_i(op, 2, 1, 23));
+                assert_ne!(st & EXEC_IS_EXCEPTION, 0, "{op:#x} misses the TLB");
+                assert_eq!(exec.core.cp0_badvaddr, 0x0043_1003, "{op:#x}");
+            }
+        }).unwrap().join().unwrap();
+    }
+
     /// A CPU executing NOPs (zeroed mock memory) from 0x80000000 upward.
     fn nop_cpu() -> crate::mips_exec::MipsCpu<PassthroughTlb, PassthroughCache> {
         let (mut exec, _mem) = create_executor();
@@ -8086,7 +8104,7 @@ mod tests {
         exec.core.pc = 0xffff_ffff_8000_1000;
         let jit = exec.jitv2.clone();
         let cpu = Arc::new(crate::mips_exec::MipsCpu::new(exec));
-        let world = crate::smp::World::new();
+        let world = crate::smp::World::with_parking(cpu.park_slot().parking().clone());
         world.set_slots(vec![cpu.park_slot()]);
         let page = || {
             let mut jit = jit.lock();
@@ -8221,8 +8239,9 @@ mod tests {
     #[test]
     fn a_monitor_step_after_a_remap_still_steps() {
         let cpu = nop_cpu();
-        let world = crate::smp::World::new();
-        world.set_slots(vec![crate::mips_exec::CpuDevice::park_slot(&cpu)]);
+        let slot = crate::mips_exec::CpuDevice::park_slot(&cpu);
+        let world = crate::smp::World::with_parking(slot.parking().clone());
+        world.set_slots(vec![slot]);
         world.layout_changed();
         let (r, out) = mon(&cpu, "step 2");
         assert!(r.is_ok(), "{:?}", r);
@@ -8470,11 +8489,15 @@ mod tests {
             }
         });
 
-        let now = exec.core.count_now();
-        exec.core.write_cp0(11, now.wrapping_add(90_000) as u64);
+        // The Count write starts the 1 ms, so the clock is read before it: a
+        // host that stalls anywhere from here on only makes the interrupt
+        // later. `count_now` would not do as the start, because until the next
+        // instruction it repeats the last Count, however old that is.
+        let t0 = Instant::now();
+        exec.core.write_cp0(9, 0);
+        exec.core.write_cp0(11, 90_000);
         exec.core.cp0_status |= STATUS_IE;
         assert_eq!(exec.core.hot.interrupts.load(Ordering::SeqCst) & crate::mips_core::CAUSE_IP7 as u64, 0);
-        let t0 = Instant::now();
         while exec.core.cp0_status & STATUS_EXL == 0 && !parked(&exec) {
             step(&mut exec);
         }
@@ -8557,7 +8580,7 @@ mod tests {
     #[cfg(feature = "idle-pause")]
     #[test]
     fn idle_park_wakes_for_an_interrupt_masked_by_a_raised_spl() {
-        use crate::idle_park::{parked, wake, IdleParkState, PARK_TEST_LOCK};
+        use crate::idle_park::IdleParkState;
         use crate::mips_core::{CAUSE_IP4, STATUS_EXL, STATUS_IE, STATUS_IM_SHIFT};
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::mpsc::channel;
@@ -8588,13 +8611,15 @@ mod tests {
         struct Ptr(*const AtomicU64);
         unsafe impl Send for Ptr {}
 
-        let _one = PARK_TEST_LOCK.lock(); // (one parker at a time)
+        let parking = std::sync::Arc::new(crate::smp::Parking::new());
+        let cpu_parking = parking.clone();
         let running = std::sync::Arc::new(AtomicBool::new(true));
         let (ptr_tx, ptr_rx) = channel::<Ptr>();
         let (done_tx, done_rx) = channel::<Result<u32, u64>>();
         let run = running.clone();
         let cpu = std::thread::spawn(move || {
             let (mut exec, mem) = create_executor();
+            exec.core.parking = cpu_parking;
             // the loop
             let mut a = loop_pa;
             let mut put = |w: u32| { mem.set_word(a, w); a += 4; };
@@ -8653,11 +8678,11 @@ mod tests {
         let p = ptr_rx.recv().unwrap();
         // the guest parked in the masked stretch: now the timer
         let t0 = std::time::Instant::now();
-        while !parked() && t0.elapsed() < Duration::from_secs(5) {
+        while !parking.any_parked() && t0.elapsed() < Duration::from_secs(5) {
             std::thread::yield_now();
         }
         unsafe { &*p.0 }.fetch_or(CAUSE_IP4 as u64, Ordering::SeqCst);
-        wake();
+        parking.wake();
         let got = match done_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(r) => r,
             Err(_) => {

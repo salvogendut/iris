@@ -12,7 +12,7 @@ use crate::cpu::mips_exec::CpuDevice;
 use crate::cpu::smp::World;
 use crate::dev::l1::L1;
 use crate::dev::ps2::Ps2Controller;
-use crate::dev::serial_host::CiSerialBackend;
+use crate::dev::serial_host::{CiSerialBackend, ConsoleKeys};
 use crate::dev::widths::{self, access_widths};
 use crate::devlog::{LogDevice, LogModule};
 use crate::gdb_stub::CpuDebug;
@@ -42,6 +42,10 @@ pub const RESET_WINDOW: u64 = 0x1fc0_0000;
 
 /// The most nodes a machine holds on either family: two, joined by their NI ports.
 pub const MAX_NODES: usize = 2;
+/// The most processors one node board holds: a Bedrock's two PIs of two (a Hub
+/// has one PI of two).
+pub const MAX_NODE_CPUS: usize = 4;
+const _: () = assert!(MAX_NODES * MAX_NODE_CPUS <= crate::traits::MAX_CPUS, "per-CPU tables are MAX_CPUS long");
 
 /// A node number: the node field of a 40-bit physical address whose number
 /// starts at a family's node shift.
@@ -731,6 +735,8 @@ pub struct BoardIo {
     pub flush_nvram: Box<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// The console, when it serves the CI socket.
     pub console: Option<Arc<CiSerialBackend>>,
+    /// What the front end types on the console, `--ci` or not.
+    pub keys: Arc<ConsoleKeys>,
     pub attach_net: Box<dyn Fn(Link) + Send + Sync>,
     /// Run the closure over the SCSI buses that hold the machine's disks.
     #[allow(clippy::type_complexity)]
@@ -1294,9 +1300,7 @@ impl<C: Device + Resettable + NodeSnapshot + 'static, F: Device + Resettable + N
         self.io.console.clone()
     }
     fn inject_serial_console(&self, bytes: &[u8]) {
-        if let Some(console) = &self.io.console {
-            console.push_host(bytes);
-        }
+        self.io.keys.type_in(bytes);
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self

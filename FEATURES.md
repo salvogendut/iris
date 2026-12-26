@@ -132,6 +132,13 @@ get (`scripts/dist/lib.sh`'s `DEFAULT_GUI_FEATURES`, plus `bundled`).
 | `lightning`, `jitv2`, `idle-pause` | The emulator's speed features. | `iris/...` |
 | `hostgl` | Host OpenGL for IRIX programs. | `iris/hostgl`, `iris/hostcall` |
 
+### iris-gui-android (the Android app)
+
+`scripts/dist/package-android.sh --debug` builds an APK; Gradle runs Cargo. The
+features are fixed in the crate: `lightning`, `jitv2`, `gpujit`, `idle-pause`
+and wgpu, which draws the guest's screen. There is no `pcap` or
+`hostgl`. See [docs/gui-shell-android.md](docs/gui-shell-android.md).
+
 ### iris-audio
 
 Source: [iris-audio/Cargo.toml](iris-audio/Cargo.toml). The host audio output
@@ -145,6 +152,9 @@ core's path dependency, and the core takes its default features.
 | `pulse` | PulseAudio native-protocol backend, which also reaches PipeWire's pipewire-pulse. Pure Rust; Unix only. | `dep:pulseaudio` |
 | `wasapi` | WASAPI backend, using only libraries that are part of Windows. | `dep:windows`, `dep:windows-core` |
 | `coreaudio` | CoreAudio backend, using only macOS frameworks. | — |
+
+The AAudio backend for Android has no feature: it is always built there and
+uses only the system's library.
 
 ### iris-prom
 
@@ -392,11 +402,11 @@ How the host draws the graphics board. The board itself is a `[[devices]]` entry
 
 | Key | Default | Values and behavior |
 |---|---|---|
-| `graphics.threads` | `2` (O2: `3`) | Threads the board's fragment pipeline draws on, at least 1. VPro and InfiniteReality: the screen tiles' owners, besides its front-end and raster threads; more help on a host with cores to spare. O2: the threads CRIME's rendering engine draws on in all: its own thread sets primitives up and walks them in 8x8 blocks, the others draw the blocks; 1 does everything on the engine's thread. |
+| `graphics.threads` | `2` (O2: `3`) | Threads the board's fragment pipeline draws on, at least 1. VPro and InfiniteReality: the screen tiles' owners, besides its front-end and raster threads; more help on a host with cores to spare. O2: the threads CRIME's rendering engine draws on in all: its own thread sets primitives up and walks them in 8x8 blocks, the others draw the blocks; 1 does everything on the engine's thread. Unset, a host with at most four usable CPUs gets one fewer thread than the board default, and a host with at most two gets one (the guest CPU and display threads are runnable beside the draw threads); an explicit count is never reduced. |
 | `graphics.tile` | `32` | The fragment pipeline's screen tile size in pixels. VPro and InfiniteReality: a power of two from 8 to 256; with many threads, 64 can be faster. O2: the bin size, 32 to 128. Each tile's or bin's work runs in order on one worker at a time. |
-| `graphics.raster` | `cpu` | VPro, IMPACT and Newport: where the raster unit runs. `cpu` keeps the existing board path; `wgpu` draws on the host GPU through wgpu compute (needs a build with the `wgpu` feature). Newport's experimental production mode makes its complete RGB and auxiliary planes GPU-authoritative and has no unsupported-operation CPU fallback. An IMPACT board then has one raster engine, whatever `IRIS_MGRAS_ENGINES` says. With `wgpu` a GPU failure is terminal: the board answers bus errors, the window keeps its last frame, and the machine stops and refuses to start or reset again. |
+| `graphics.raster` | `cpu` | VPro, IMPACT and Newport: where the raster unit runs. `cpu` keeps the existing board path; `wgpu` draws on the host GPU through wgpu compute (needs a build with the `wgpu` feature); `auto` leaves it to the front end: the Mac, iPad/iPhone and Android apps then use the GPU for IMPACT and VPro, and the CPU for Newport or when the GPU cannot run the raster, and everything else reads it as `cpu`. Newport's experimental production mode makes its complete RGB and auxiliary planes GPU-authoritative and has no unsupported-operation CPU fallback. An IMPACT board then has one raster engine, whatever `IRIS_MGRAS_ENGINES` says. With `wgpu` a GPU failure is terminal: the board answers bus errors, the window keeps its last frame, and the machine stops and refuses to start or reset again. |
 | `graphics.gpu_present` | `direct` when a board uses wgpu | How a `raster = "wgpu"` board (Newport, IMPACT, VPro) reaches a visible window. `direct` presents the board's GPU frames through `renderer = "wgpu"` with no readback, and startup fails if the renderer is not wgpu. `readback` explicitly selects the slow path that reads each newly composed frame back for the GL/CPU compositor (Newport synchronizes both complete planes; IMPACT and VPro read the composed frame). `newport_mode` (and `--newport-mode`), its earlier Newport-only name, is still read. |
-| `graphics.gpu_backend` | `auto` | The wgpu backend for `raster = "wgpu"`: auto, vulkan, metal, dx12 or gl. `WGPU_BACKEND` overrides it. Newport, IMPACT and VPro accept only Vulkan or D3D12, the backends their GPU rasters have been validated on: `metal` and `gl` are refused, and startup fails if `auto` or `WGPU_BACKEND` resolves to another. On macOS use `raster = "cpu"`. |
+| `graphics.gpu_backend` | `auto` | The wgpu backend for `raster = "wgpu"`: auto, vulkan, metal, dx12 or gl. `WGPU_BACKEND` overrides it. Newport, IMPACT and VPro accept Vulkan, D3D12 and Metal, the backends their GPU rasters have been validated on: `gl` is refused, and startup fails if `auto` or `WGPU_BACKEND` resolves to it. On macOS `auto` is Metal. A GPU without indirect dispatch or below wgpu's default limits (the iOS simulator's) is refused whatever the backend. |
 
 <a id="devices"></a>
 
@@ -422,12 +432,13 @@ takes; `--device [NAME:]TYPE[@SLOT][,KEY=VALUE]...` adds or replaces one from th
 | `daynaport` | a SCSI target | `mac` (`00:80:19:44:50:<target>` when unset), `subnet` (`192.168.10.0/24` when unset, separate from ec0's). Refused on the machines with built-in Ethernet only (the O2, the Origin 200, Origin 2000 and Onyx2, the Fuel and the Tezro) and when the onboard Ethernet's backend is a `stream:` segment. |
 | `nvme` | a PCI slot | `path` (raw or CHD, at most 2 TiB), `overlay`, `write_cache` (as for `hdd`). An NVM Express controller with one namespace; any number per machine; see [docs/nvme.md](docs/nvme.md). |
 | `qla2200` | a PCI slot | A QLogic ISP2200 Fibre Channel adapter; its disks are `hdd` entries at `CARD/loopN`, N the loop ID 0 to 125. The Origin 3200 and Onyx 3000 have one fitted at `xio15/pci0/1`. See [docs/fibre-channel.md](docs/fibre-channel.md). |
-| `camera` | the Indy's video input (`video`; `--list-slots` shows it) | `backend`: `webcam:N` (host camera N, `webcam:0` when unset), `test_pattern` or `black`; `standard`: `ntsc` (60 fields/s) or `pal` (50). Each backend attaches the IndyCam on D1. With no entry D1 is disconnected and VINO starts no DMA thread. The on-board analog decoder remains accessible. |
+| `camera` | a video input: the Indy's (`video`; `--list-slots` shows it) or a Personal Video board's (`CARD/video`) | `backend`: `webcam:N` (host camera N, `webcam:0` when unset), `test_pattern` or `black`; `standard`: `ntsc` (60 fields/s) or `pal` (50); `fit`: `stretch` (the default) or `letterbox`, for a camera that is not 4:3. On the Indy each backend attaches the IndyCam on D1. With no entry D1 is disconnected and VINO starts no DMA thread. The on-board analog decoder remains accessible. |
 | `net` | an Ethernet port (`ethernet`: the machine's own; a card that has one brings `CARD/ethernet`) | `backend`: `nat` (the default: the built-in gateway), `pcap` or `pcap:IFACE` (a host interface; needs `--features pcap`), `stream:tcp:IP:PORT` or `stream:unix:PATH` (a private segment; not shared with a DaynaPort); `mac` (`08:00:69:12:34:56` when unset; injected only into blank PROM battery-backed MAC slots). A port with no entry is NAT, and `none` there unplugs it (the MAC goes with the entry). See [NETWORKING.md](NETWORKING.md). |
 | `audio` | a sound port (`audio`: the Indy's, Indigo2's, O2's, Octane's and Onyx2's own chip; an ICE1724 card brings `CARD/audio`) | `backend`: `default` (CoreAudio on macOS, WASAPI on Windows, a PulseAudio server or PipeWire's pipewire-pulse on Linux and the other Unixes), `pulse`, `wasapi`, `coreaudio`, `null` (the device runs and its sound is discarded) or `file:PATH` (a 48 kHz 16-bit WAV file, written in real time as the host stream would play it, silence included; for headless runs and for checking what a guest played); `prebuf_ms` (`20`: how much sound a stream holds before it plays, the margin against a late guest and the latency iris adds); `latency_ms` (the host device's buffer; unset: its low-latency default); `channels` (`2`: speakers the Tezro's multichannel card plays to, 2, 4, 6 or 8; other sound devices are stereo); `input_file` (HAL2 analog input from a raw stereo s16le PCM file or Unix FIFO at the guest ADC rate). The stream follows a change of the host's default output device and keeps running with no device or server until one appears. A port with no entry plays to the host, and `none` there keeps the chip and discards its sound. |
 | `serial` | a serial port (`serial1`, `serial2`, ...; `--list-slots` lists them) | `backend`: one string or a list of `tcp:PORT` (telnet on 127.0.0.1, 0 = any free port), `unix:PATH` (raw bytes) and `log:PATH` (a transcript). The device replaces the port's default (TCP 8880 and up; under `--ci` any free port on every port but the console); with no `backend` the port is unplugged. `hostserial`, `midi_synth`, `midi_raw` and `spaceball` put a device on the port instead. See [HELP.md](HELP.md#serial-ports). |
 | `ice1724` | a PCI slot | The IC Ensemble ICE1724 audio card; plays as the `audio` entry at `CARD/audio` sets. |
 | `pci_cage`, `pci_shoehorn` | an Octane XIO slot (`xio9` to `xio13`; the cage at `xio13`, alias `pci_module`) | The PCI module (slots 1 to 3) and the single-slot XIO-to-PCI adapter; see [docs/pci.md](docs/pci.md#option-boards-in-xio-slots). |
+| `personal_video` | an Octane XIO slot (`xio9` to `xio12`; SGI's own board was seen at `xio11`, alias `slot_b`) | The OCTANE Personal Video board. IRIX captures video through it from a `camera` at its `video` slot (`slot_b/video`); video out is not modelled. See [docs/octane-ip30.md](docs/octane-ip30.md#personal-video). |
 | `pci_bridge` | a PCI slot | A PCI-to-PCI bridge, with one slot behind it at `BRIDGE/pci0/0`. |
 | `virtio_serial` | a spare slot (a GIO slot on the Indy and Indigo2) | `port` tables, `[[devices.port]]`, at most 31: `name`, `console`, and `tcp_port` (raw TCP on 127.0.0.1) or `socket` (a Unix socket, exclusive with `tcp_port`); one console on TCP 8890 when none. See [docs/dev/virtio-serial.md](docs/dev/virtio-serial.md). |
 | `virtio_9p` | a spare slot | `path` (required), `tag` (`"share"`), `readonly`, `owners` (`"squash"` or `"passthrough"`), `uid`, `gid`, `uid_map`, `gid_map`. Needs a Unix host; see [docs/dev/virtio-9p.md](docs/dev/virtio-9p.md). |
@@ -527,6 +538,7 @@ Embedded frontends can set the runtime-only `AudioConfig.output` factory to rece
 |---|---|---|
 | `jitv2.threads` | one per CPU, at most 4, capped by the host's CPUs | Fixed compile-pool size at startup; must be at least 1 (0 is rejected). Unset, the pool has one thread per guest CPU, up to 4 — capped by the host's usable CPUs, one of which is held back for the emulator's device threads. The guest's own CPU threads are not counted against the pool: they are the ones waiting for the compiles, and they keep interpreting while the pool works. `--jitv2-threads` overrides. |
 | `jitv2.compile` | `async` | Where a hot region is compiled: `async` on the pool's threads while the CPU keeps interpreting it (fastest), or `sync` on the CPU thread, so the compiled code runs at once and every run executes the same host code. `sync` needs one CPU and is refused in a `lightning` build. `--jitv2-compile` overrides. |
+| `jitv2.intrun` | `1` | How many consecutive guest instructions share one pending-interrupt check in compiled code (1–32). 1 checks at every instruction. A higher number makes compiled code smaller and can make it faster, mostly on hosts with few cores, but an interrupt is taken up to that many guest instructions late. 8 gets nearly all of the gain. `--jitv2-intrun` overrides this key, and `IRIS_JIT_INTRUN` overrides both. |
 | `jitv2.cache` | `false` | Opt-in compiled-page disk cache; needs jitv2. |
 | `jitv2.cache_dir` | `""` | Blank selects platform user cache directory plus iris/jitv2. |
 
@@ -680,6 +692,7 @@ iris-gui does not parse this standalone option set; use its named-machine UI.
 | `--bank3` | RAM bank 3 size in MB (0/8/16/32/64/128; IP28 also supports 256/512) |
 | `--jitv2-threads` | jitv2 compile-pool threads (default: one per guest CPU, at most 4, capped by the host's usable CPUs; see jitv2.threads) |
 | `--jitv2-compile MODE` | Where jitv2 compiles: `async` on the pool's threads (default) or `sync` on the CPU thread, so a run executes the same host code every time. One CPU only. Sets `jitv2.compile`. |
+| `--jitv2-intrun N` | Guest instructions per interrupt check in compiled code, 1–32 (default 1: every instruction; see jitv2.intrun). Sets `jitv2.intrun`. |
 | `--device SPEC` | Place a device: `[NAME:]TYPE[@SLOT][,KEY=VALUE]...`, as a `[[devices]]` entry (`hdd@scsi0/t1,path=irix65.raw`; a value is read as TOML when it parses as one). A named one replaces the file's device of that name. |
 | `--list-slots` | Print the machine's slots as a tree, their aliases, what is in each and what it takes, then exit. |
 | `--config-show` | Print the effective config as an iris.toml with only what differs from the machine's defaults, each device at its resolved slot, then exit. |
@@ -1024,8 +1037,9 @@ Unsupported work and device loss are fatal to the machine; neither can switch
 to CPU raster or claim success from stale CPU shadows.
 
 The default direct mode requires the visible window to use
-`renderer = "wgpu"` on that same device. Vulkan and D3D12 are the initial
-validated production backends. Direct-mode screenshots, CI capture and VNC
+`renderer = "wgpu"` on that same device, or one of the native apps that draw
+the screen on it (the Mac, iPad, iPhone and Android apps). Vulkan, D3D12 and,
+on Apple silicon, Metal are the validated production backends. Direct-mode screenshots, CI capture and VNC
 map only requested composed output; ordinary presentation maps neither raw
 planes nor composed output. If the required presenter cannot be created,
 startup fails and the already-started machine is stopped and flushed.

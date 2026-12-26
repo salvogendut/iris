@@ -4,6 +4,8 @@
 //!   Linux   — `camera_v4l`   (V4L2 via the `v4l` crate; requires libv4l-dev)
 //!   macOS   — `camera_nokhwa` (AVFoundation via nokhwa)
 //!   Windows — `camera_nokhwa` (MediaFoundation via nokhwa)
+//!   iOS     — `camera_avf`    (AVFoundation via the objc2 bindings)
+//!   Android — `camera_ndk`    (Camera2 via the NDK)
 //!   others  — `camera_none` (no camera: the black field)
 //!
 //! A worker thread opens the camera in the mode `format::choose_mode` picks
@@ -29,13 +31,22 @@ use crate::video_source::{Field, FieldParity, VideoSource, VideoStandard};
 #[path = "camera_format.rs"]
 pub(crate) mod format;
 
+#[path = "camera_handheld.rs"]
+pub mod handheld;
+
 #[cfg(target_os = "linux")]
 #[path = "camera_v4l.rs"]
 mod backend;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "windows", all(target_os = "macos", not(iris_camera_avf))))]
 #[path = "camera_nokhwa.rs"]
 mod backend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(any(target_os = "ios", all(target_os = "macos", iris_camera_avf)))]
+#[path = "camera_avf.rs"]
+mod backend;
+#[cfg(target_os = "android")]
+#[path = "camera_ndk.rs"]
+mod backend;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
 #[path = "camera_none.rs"]
 mod backend;
 
@@ -50,18 +61,57 @@ pub(crate) struct Shared {
     pub frame_count: u64,
     /// Capture resolution reported by the backend once streaming starts.
     pub capture_res: Option<(u32, u32)>,
+    /// Why the backend gave up, when it says: the source then stays black.
+    pub error:       Option<String>,
+    pub fit: Fit,
+    /// The camera's Y'CbCr is BT.709, as HD video is; the fields we hand out
+    /// are BT.601. The backend sets it if the host says so.
+    pub bt709: bool,
+}
+
+/// How a camera's picture goes into the 4:3 frame of a broadcast standard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Over the whole frame, squeezed if the camera is wider.
+    #[default]
+    Stretch,
+    /// In its own shape, with black bars.
+    Letterbox,
+}
+
+impl Fit {
+    /// The part of a `w`x`h` frame, as (x, y, width, height), that a
+    /// `sw`x`sh` picture of square pixels covers. All are even, so chroma
+    /// pairs and fields stay whole.
+    fn area(self, sw: u32, sh: u32, w: u32, h: u32) -> (u32, u32, u32, u32) {
+        let (wide, tall) = (sw as u64 * 3, sh as u64 * 4);
+        if self == Fit::Stretch || wide == tall || wide == 0 || tall == 0 {
+            (0, 0, w, h)
+        } else if wide > tall {
+            let used = ((h as u64 * tall / wide) as u32 & !1).max(2);
+            (0, (h - used) / 2 & !1, w, used)
+        } else {
+            let used = ((w as u64 * wide / tall) as u32 & !1).max(2);
+            ((w - used) / 2 & !1, 0, used, h)
+        }
+    }
 }
 
 // ─── CameraSource ────────────────────────────────────────────────────────────
 
 pub struct CameraSource {
     standard: VideoStandard,
+    /// The size of a field.
+    size:     (u32, u32),
     shared:   Arc<Mutex<Shared>>,
     /// Cleared on drop to stop the capture loop so the host camera is released
     /// (its indicator light turns off) rather than the worker running until the
     /// process exits. The backend polls this between frames.
     running:  Arc<AtomicBool>,
     worker:   Option<thread::JoinHandle<()>>,
+    /// The field handed out before the camera's first frame.
+    black:    Arc<[u8]>,
 }
 
 impl CameraSource {
@@ -70,7 +120,11 @@ impl CameraSource {
     }
 
     pub fn new_with_index(standard: VideoStandard, camera_index: u32) -> Result<Self, String> {
-        let (field_w, field_h) = standard.field_size();
+        Self::with_field_size(standard, camera_index, standard.field_size(), Fit::Stretch)
+    }
+
+    pub fn with_field_size(standard: VideoStandard, camera_index: u32, size: (u32, u32), fit: Fit) -> Result<Self, String> {
+        let (field_w, field_h) = size;
         let frame_w = field_w;
         let frame_h = field_h * 2;
 
@@ -81,6 +135,9 @@ impl CameraSource {
             next_parity: FieldParity::Even,
             frame_count: 0,
             capture_res: None,
+            error:       None,
+            fit,
+            bt709: false,
         }));
         let s2 = shared.clone();
         let running = Arc::new(AtomicBool::new(true));
@@ -91,7 +148,15 @@ impl CameraSource {
             .spawn(move || backend::capture_loop(s2, frame_w, frame_h, camera_index, r2))
             .map_err(|e| format!("camera worker spawn failed: {}", e))?;
 
-        Ok(Self { standard, shared, running, worker: Some(worker) })
+        Ok(Self { standard, size, shared, running, worker: Some(worker), black: black_field(field_w, field_h) })
+    }
+}
+
+impl CameraSource {
+    /// Why no picture will come, when the backend has said so (no permission,
+    /// no such camera). `None` does not promise one: not every backend reports.
+    pub fn error(&self) -> Option<String> {
+        self.shared.lock().error.clone()
     }
 }
 
@@ -110,20 +175,22 @@ impl Drop for CameraSource {
 impl VideoSource for CameraSource {
     fn standard(&self) -> VideoStandard { self.standard }
 
+    fn ready(&self) -> bool { self.shared.lock().frame_count > 0 }
+
     fn status(&self) -> String {
         let s = self.shared.lock();
         let res = match s.capture_res {
             Some((w, h)) => format!("{}×{}", w, h),
             None         => "pending".to_string(),
         };
-        let (fw, fh) = self.standard.field_size();
+        let (fw, fh) = self.size;
         format!("frames={} capture={} output={}×{} standard={:?}",
             s.frame_count, res, fw, fh * 2, self.standard)
     }
 
     fn next_field(&self) -> Field {
         let period     = self.standard.field_period();
-        let (w, h)     = self.standard.field_size();
+        let (w, h)     = self.size;
 
         let (parity, pixels, due) = {
             let mut s = self.shared.lock();
@@ -148,7 +215,7 @@ impl VideoSource for CameraSource {
             self.shared.lock().next_due = now + period;
         }
 
-        let pixels = pixels.unwrap_or_else(|| black_field(w, h));
+        let pixels = pixels.unwrap_or_else(|| self.black.clone());
         Field { parity, width: w, height: h, pixels }
     }
 }
@@ -157,10 +224,15 @@ impl VideoSource for CameraSource {
 
 pub(crate) fn black_field(w: u32, h: u32) -> Arc<[u8]> {
     let mut buf = vec![0u8; (w * h * 2) as usize];
-    for c in buf.chunks_mut(4) {
-        c[0] = 128; c[1] = 16; c[2] = 128; c[3] = 16;
-    }
+    fill_black(&mut buf);
     Arc::from(buf)
+}
+
+/// Black UYVY: neutral chroma and the lowest video luma, pixel by pixel.
+fn fill_black(uyvy: &mut [u8]) {
+    for p in uyvy.chunks_exact_mut(2) {
+        p.copy_from_slice(&[128, 16]);
+    }
 }
 
 /// One-pass area-averaging downscale + YUYV→UYVY reorder.
@@ -168,8 +240,15 @@ pub(crate) fn black_field(w: u32, h: u32) -> Arc<[u8]> {
 /// Input is standard YUYV (Y0 Cb Y1 Cr); output is canonical UYVY (U Y0 V Y1).
 /// See the long comment in the original camera.rs for why U/V are read straight
 /// without swapping.
+#[cfg(test)]
 pub(crate) fn downscale_yuyv_to_uyvy(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let mut dst = vec![0u8; (dw * dh * 2) as usize];
+    downscale_yuyv_into_uyvy(src, sw, sh, dw, dh, &mut dst);
+    dst
+}
+
+/// The same into `dst`, `dw`x`dh` UYVY.
+fn downscale_yuyv_into_uyvy(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32, dst: &mut [u8]) {
     let dw_pairs = dw / 2;
 
     for dy in 0..dh {
@@ -200,13 +279,30 @@ pub(crate) fn downscale_yuyv_to_uyvy(src: &[u8], sw: u32, sh: u32, dw: u32, dh: 
             if n == 0 { n = 1; }
 
             let di = ((dy * dw + dx0) * 2) as usize;
-            dst[di    ] = (u_s  / n) as u8;
-            dst[di + 1] = (y0_s / n) as u8;
-            dst[di + 2] = (v_s  / n) as u8;
-            dst[di + 3] = (y1_s / n) as u8;
+            // To nearest: rounding down pulls neutral chroma below 128, which
+            // tints dark areas green.
+            let mean = |sum: u32| ((sum + n / 2) / n) as u8;
+            dst[di    ] = mean(u_s);
+            dst[di + 1] = mean(y0_s);
+            dst[di + 2] = mean(v_s);
+            dst[di + 3] = mean(y1_s);
         }
     }
-    dst
+}
+
+/// Convert video-range UYVY from the BT.709 matrix to the BT.601 one, in place.
+/// Grays stay as they are.
+fn bt709_to_bt601(uyvy: &mut [u8]) {
+    // 16.16 fixed point; 0 and 255 are sync codes in BT.601 video.
+    let code = |v: i32| ((v + (1 << 15)) >> 16).clamp(1, 254) as u8;
+    for p in uyvy.chunks_exact_mut(4) {
+        let (u, v) = (p[0] as i32 - 128, p[2] as i32 - 128);
+        let luma = 6508 * u + 12563 * v;
+        p[0] = code((128 << 16) + 64871 * u - 7252 * v);
+        p[1] = code(((p[1] as i32) << 16) + luma);
+        p[2] = code((128 << 16) - 4748 * u + 64448 * v);
+        p[3] = code(((p[3] as i32) << 16) + luma);
+    }
 }
 
 /// Rate-limited reporting of frames the backend could not use, so a camera
@@ -252,31 +348,79 @@ impl FrameReporter {
     }
 }
 
+/// What a capture thread keeps from frame to frame, so that a camera that
+/// does not change size allocates nothing after its first frame or two.
+#[derive(Default)]
+struct Publish {
+    /// The downscaled picture, before it goes into the fields.
+    picture: Vec<u8>,
+    /// The fields published one frame before the current ones, to be written
+    /// in place once no consumer holds them.
+    spare: [Option<Arc<[u8]>>; 2],
+}
+
+thread_local! {
+    // Per capture thread, so the backends need not carry it; it goes when
+    // the thread does, with the camera.
+    static PUBLISH: std::cell::RefCell<Publish> = Default::default();
+}
+
+/// A spare field of `len` bytes to write, if nobody else still holds it, or
+/// a new one.
+fn writable(spare: &mut Option<Arc<[u8]>>, len: usize) -> Arc<[u8]> {
+    match spare.take() {
+        Some(a) if a.len() == len && Arc::strong_count(&a) == 1 && Arc::weak_count(&a) == 0 => a,
+        _ => Arc::from(vec![0u8; len]),
+    }
+}
+
 /// Downscale a converted frame to VINO's size, split it into fields and
 /// publish them.
 pub(crate) fn publish_frame(shared: &Mutex<Shared>, f: &format::YuyvFrame,
                             frame_w: u32, frame_h: u32) -> u64 {
-    let frame = downscale_yuyv_to_uyvy(&f.data, f.width, f.height, frame_w, frame_h);
-    let (even, odd) = split_fields(&frame, frame_w, frame_h);
-    let mut s = shared.lock();
-    s.even = Some(Arc::from(even));
-    s.odd  = Some(Arc::from(odd));
-    s.frame_count += 1;
-    s.frame_count
+    let (fit, bt709) = { let s = shared.lock(); (s.fit, s.bt709) };
+    let (x, y, w, h) = fit.area(f.width, f.height, frame_w, frame_h);
+    PUBLISH.with(|p| {
+        let Publish { picture, spare } = &mut *p.borrow_mut();
+        picture.resize((w * h * 2) as usize, 0);
+        downscale_yuyv_into_uyvy(&f.data, f.width, f.height, w, h, picture);
+        // JPEG was decoded to RGB and is BT.601 already.
+        if bt709 && !f.was_jpeg {
+            bt709_to_bt601(picture);
+        }
+        let len = (frame_w * (frame_h / 2) * 2) as usize;
+        let mut fields = [writable(&mut spare[0], len), writable(&mut spare[1], len)];
+        let [even, odd] = &mut fields;
+        write_fields(picture, (x, y, w, h), frame_w, frame_h,
+                     Arc::get_mut(even).unwrap(), Arc::get_mut(odd).unwrap());
+        let [even, odd] = fields;
+        let mut s = shared.lock();
+        *spare = [s.even.replace(even), s.odd.replace(odd)];
+        s.frame_count += 1;
+        s.frame_count
+    })
 }
 
-/// Split an interlaced frame into even (rows 0,2,…) and odd (rows 1,3,…) fields.
-pub(crate) fn split_fields(frame: &[u8], w: u32, h: u32) -> (Vec<u8>, Vec<u8>) {
-    let row_bytes = (w * 2) as usize;
-    let field_h   = (h / 2) as usize;
-    let mut even  = Vec::with_capacity(row_bytes * field_h);
-    let mut odd   = Vec::with_capacity(row_bytes * field_h);
-    for y in 0..h as usize {
-        let row = &frame[y * row_bytes .. (y + 1) * row_bytes];
-        if y & 1 == 0 { even.extend_from_slice(row); }
-        else          { odd .extend_from_slice(row); }
+/// Put `picture`, which covers `area` (x, y, width, height) of a
+/// `w`x`h` frame, into that frame's even (rows 0, 2, …) and odd (rows 1,
+/// 3, …) fields, black around it.
+fn write_fields(picture: &[u8], area: (u32, u32, u32, u32), w: u32, h: u32,
+                even: &mut [u8], odd: &mut [u8]) {
+    let (x, y, pw, ph) = area;
+    let row_bytes = w as usize * 2;
+    let (left, line) = (x as usize * 2, pw as usize * 2);
+    for r in 0..h {
+        let field = if r & 1 == 0 { &mut *even } else { &mut *odd };
+        let row = &mut field[(r / 2) as usize * row_bytes..][..row_bytes];
+        if (y..y + ph).contains(&r) {
+            let from = (r - y) as usize * line;
+            fill_black(&mut row[..left]);
+            row[left..left + line].copy_from_slice(&picture[from..from + line]);
+            fill_black(&mut row[left + line..]);
+        } else {
+            fill_black(row);
+        }
     }
-    (even, odd)
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -294,10 +438,13 @@ mod tests {
     fn live_host_camera_delivers_frames() {
         let cam = CameraSource::new(VideoStandard::Ntsc).unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while cam.shared.lock().frame_count < 10 && Instant::now() < deadline {
+        while cam.shared.lock().frame_count < 10 && cam.error().is_none() && Instant::now() < deadline {
             thread::sleep(std::time::Duration::from_millis(100));
         }
         eprintln!("camera status: {}", cam.status());
+        if let Some(why) = cam.error() {
+            panic!("the camera backend gave up: {why}");
+        }
         if cam.shared.lock().frame_count < 10 {
             // The worker is stuck waiting for a frame and dropping would join
             // it forever (no permission, or the camera is in use).
@@ -315,6 +462,17 @@ mod tests {
         assert_eq!(&b[..], &[128, 16, 128, 16]);
     }
 
+    /// 16:9 in a 4:3 frame takes three quarters of its lines, whatever the
+    /// frame's own pixels are, and a narrow picture part of its width.
+    #[test]
+    fn a_letterboxed_picture_keeps_its_shape() {
+        assert_eq!(Fit::Letterbox.area(3840, 2160, 720, 486), (0, 60, 720, 364));
+        assert_eq!(Fit::Letterbox.area(1920, 1080, 768, 576), (0, 72, 768, 432));
+        assert_eq!(Fit::Letterbox.area(1024, 768, 720, 486), (0, 0, 720, 486));
+        assert_eq!(Fit::Letterbox.area(720, 1080, 640, 480), (160, 0, 320, 480));
+        assert_eq!(Fit::Stretch.area(3840, 2160, 720, 486), (0, 0, 720, 486));
+    }
+
     #[test]
     fn split_fields_partitions_rows_by_parity() {
         // Two-row frame, each row is 4 bytes (2 pixels UYVY).
@@ -322,9 +480,51 @@ mod tests {
             0x01, 0x02, 0x03, 0x04,  // row 0 → even
             0x11, 0x12, 0x13, 0x14,  // row 1 → odd
         ];
-        let (e, o) = split_fields(&frame, 2, 2);
-        assert_eq!(e, vec![0x01, 0x02, 0x03, 0x04]);
-        assert_eq!(o, vec![0x11, 0x12, 0x13, 0x14]);
+        let (mut e, mut o) = ([0; 4], [0; 4]);
+        write_fields(&frame, (0, 0, 2, 2), 2, 2, &mut e, &mut o);
+        assert_eq!(e, [0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(o, [0x11, 0x12, 0x13, 0x14]);
+    }
+
+    /// A letterboxed picture has black rows above and below it and black
+    /// columns beside it, in both fields.
+    #[test]
+    fn write_fields_frames_a_smaller_picture_in_black() {
+        // A 2x2 picture in the middle of a 4x4 frame.
+        let picture = [1, 2, 3, 4, 5, 6, 7, 8];
+        let (mut e, mut o) = ([0; 16], [0; 16]);
+        write_fields(&picture, (2, 2, 2, 2), 4, 4, &mut e, &mut o);
+        let black = [128, 16].repeat(4);
+        assert_eq!(e[..8], black[..]);
+        assert_eq!(o[..8], black[..]);
+        assert_eq!(e[8..], [128, 16, 128, 16, 1, 2, 3, 4]);
+        assert_eq!(o[8..], [128, 16, 128, 16, 5, 6, 7, 8]);
+    }
+
+    /// Frames of an unchanged size are written into the fields of two frames
+    /// before, once nobody holds them.
+    #[test]
+    fn publishing_reuses_fields_nobody_holds() {
+        let shared = Mutex::new(Shared {
+            even: None, odd: None, next_due: Instant::now(), next_parity: FieldParity::Even,
+            frame_count: 0, capture_res: None, error: None, fit: Fit::Stretch, bt709: false,
+        });
+        let grey = [128, 128, 128, 128].repeat(2);
+        let f = format::to_yuyv(format::PixelFormat::Yuyv, 2, 2, None, &grey).unwrap();
+        // On a thread of its own, as a backend's, for a fresh scratch.
+        thread::scope(|t| { t.spawn(|| {
+            publish_frame(&shared, &f, 2, 2);
+            let first = shared.lock().even.clone().unwrap();
+            publish_frame(&shared, &f, 2, 2);
+            publish_frame(&shared, &f, 2, 2);
+            // Still held here, so not reused.
+            assert!(!Arc::ptr_eq(&first, shared.lock().even.as_ref().unwrap()));
+            let second = Arc::as_ptr(shared.lock().even.as_ref().unwrap());
+            drop(first);
+            publish_frame(&shared, &f, 2, 2);
+            publish_frame(&shared, &f, 2, 2);
+            assert_eq!(Arc::as_ptr(shared.lock().even.as_ref().unwrap()), second);
+        }); });
     }
 
     #[test]
@@ -353,5 +553,48 @@ mod tests {
         //   V  = (0x80 + 0xA0) / 2 = 0x90
         //   Y1 = (0x20 + 0x40) / 2 = 0x30
         assert_eq!(dst, vec![0x50, 0x20, 0x90, 0x30]);
+    }
+
+    /// Chroma a hair under neutral stays neutral, so black is not green.
+    #[test]
+    fn downscale_rounds_to_nearest() {
+        let mut src = [18, 128, 19, 128].repeat(4);
+        (src[1], src[3]) = (127, 127);
+        assert_eq!(downscale_yuyv_to_uyvy(&src, 8, 1, 2, 1), [128, 18, 128, 19]);
+    }
+
+    /// The primaries at full level, as each standard codes them.
+    #[test]
+    fn bt709_colours_become_bt601() {
+        for (name, [y, u, v], want) in [
+            ("red", [63, 102, 240], [81, 90, 240]),
+            ("green", [173, 42, 26], [145, 54, 34]),
+            ("blue", [32, 240, 118], [41, 240, 110]),
+            ("white", [235, 128, 128], [235, 128, 128]),
+            ("black", [16, 128, 128], [16, 128, 128]),
+        ] {
+            let mut p = [u, y, v, y];
+            bt709_to_bt601(&mut p);
+            let [y, u, v] = want;
+            for (got, want) in p.into_iter().zip([u, y, v, y]) {
+                assert!(got.abs_diff(want) <= 1, "{name}: {p:?}, not {want}");
+            }
+        }
+    }
+
+    /// The conversion happens only for a camera that says it is BT.709.
+    #[test]
+    fn only_a_bt709_camera_is_converted() {
+        for (bt709, luma) in [(false, 63), (true, 81)] {
+            let shared = Mutex::new(Shared {
+                even: None, odd: None, next_due: Instant::now(), next_parity: FieldParity::Even,
+                frame_count: 0, capture_res: None, error: None, fit: Fit::Stretch, bt709,
+            });
+            let red = [63, 102, 63, 240].repeat(2);
+            let f = format::to_yuyv(format::PixelFormat::Yuyv, 2, 2, None, &red).unwrap();
+            publish_frame(&shared, &f, 2, 2);
+            let got = shared.lock().even.clone().unwrap()[1];
+            assert!(got.abs_diff(luma) <= 1, "bt709 {bt709}: luma {got}");
+        }
     }
 }

@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::dev::serial_host::ConsoleKeys;
 use crate::config::{GraphicsBoard, MachineConfig, MachineProfile};
 use crate::cpu::parts::{self, Part};
 use crate::cpu::mips_cache_v2::MipsCache;
@@ -36,6 +37,7 @@ use crate::dev::sflash::{CfiFlash, FLASH_SIZE};
 use crate::dev::w1;
 use crate::dev::w1::sgi::{board_record_part, BoardRecord};
 use crate::dev::xbow::Xbow;
+use crate::dev::evo::EvoBoard;
 use crate::dev::xio_pci::XioPciBoard;
 use crate::hptimer::TimerManager;
 use crate::ip30::{
@@ -297,10 +299,14 @@ pub struct OctaneMachine {
     monitor_port: u16,
     /// The console UART's in-process host end in CI mode (`--ci`).
     ci_serial: Option<Arc<crate::dev::serial_host::CiSerialBackend>>,
+    /// What the front end types on the console, `--ci` or not.
+    keys: Arc<ConsoleKeys>,
     pub bridge: Arc<Bridge>,
     /// The option boards in XIO slots (`[[xio_board]]`), each a Bridge of its
     /// own, in config order.
     pub xio_boards: Vec<XioPciBoard>,
+    /// The Personal Video boards, in config order.
+    pub evo_boards: Vec<EvoBoard>,
     pub ioc3: Arc<Ioc3>,
     /// The clock on IOC3's byte bus, which IOC3 starts and stops.
     rtc: Arc<Ds1685>,
@@ -395,7 +401,17 @@ impl OctaneMachine {
                 _ => None,
             })
             .collect();
-        let xio_links = xio_widgets.iter().fold(0u16, |m, (_, w)| m | 1 << w);
+        let evos: Vec<(u8, Option<crate::config::CameraDevice>)> = resolved.placed()
+            .filter(|(d, _)| matches!(d.device, crate::devices::DeviceModel::PersonalVideo))
+            .filter_map(|(_, at)| {
+                let camera = match resolved.port(&format!("{at}/video")).map(|(_, d)| &d.device) {
+                    Some(crate::devices::DeviceModel::Camera(c)) => Some(c.clone()),
+                    _ => None,
+                };
+                Some((at.last_number()?, camera))
+            })
+            .collect();
+        let xio_links = xio_widgets.iter().map(|(_, w)| w).chain(evos.iter().map(|(w, _)| w)).fold(0u16, |m, w| m | 1 << w);
         let xbow = Arc::new(Xbow::new(xbow_revision, (1 << WIDGET_HEART) | (1 << WIDGET_BRIDGE) | gfx_link | xio_links));
         xbow.connect_host(crate::ip30::HEART_HOST, heart.clone());
 
@@ -424,6 +440,12 @@ impl OctaneMachine {
             let board = XioPciBoard::new(kind, w, up, bridge_revision);
             xbow.serve_bridge(w, board.bridge());
             eprintln!("iris: {} in XIO slot {w}", kind.label());
+            board
+        }).collect();
+        let evo_boards: Vec<EvoBoard> = evos.into_iter().map(|(w, camera)| {
+            let board = EvoBoard::new(w, xbow.upstream(vec![HostPort::new(crate::ip30::HEART_HOST, mem.clone(), heart.clone())]), camera);
+            xbow.serve_bridge(w, board.bridge());
+            eprintln!("iris: {} in XIO slot {w}", crate::dev::evo::LABEL);
             board
         }).collect();
         resolved.bind_pci(&format!("xio{WIDGET_BRIDGE}/pci0"), bridge.bus().clone())?;
@@ -509,6 +531,11 @@ impl OctaneMachine {
             phys.attach_long_window(b.widget(), b.bridge().long_window());
             phys.attach_huge_window(b.widget(), b.bridge().huge_window());
         }
+        for b in &evo_boards {
+            phys.attach_widget(b.widget(), b.bridge().clone(), false);
+            phys.attach_long_window(b.widget(), b.bridge().long_window());
+            phys.attach_huge_window(b.widget(), b.bridge().huge_window());
+        }
         for (&&(.., w), (_, g)) in impacts.iter().zip(&gfx) {
             phys.attach_widget(w, g.clone(), false);
         }
@@ -585,7 +612,7 @@ impl OctaneMachine {
         let cpus: Vec<Arc<dyn CpuDevice>> = (0..cpu_count)
             .map(|id| {
                 let (sysad, cached, tm, fasttick) = (phys.phys.clone(), flash_lines[id as usize].clone(), &timer_manager, ticks[id as usize].clone());
-                Self::build_cpu(part, id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid), cfg.perf.sgiemu_optimizations)
+                Self::build_cpu(part, id, cpu_count, memory.clone(), sysad, cached, tm, count_hz.max(1), fasttick, (cfg.machine.prid, cfg.machine.fpu_prid), cfg.perf.sgiemu_optimizations, world.parking().clone())
             })
             .collect();
         let cpu = cpus[0].clone();
@@ -659,7 +686,7 @@ impl OctaneMachine {
 
         // HEART's levels 0 to 4 are each CPU's IP2 to IP6.
         for (id, c) in cpus.iter().enumerate() {
-            heart.set_cpu_interrupts(id, c.interrupts_ptr());
+            heart.set_cpu_interrupts(id, c.irq());
             heart.set_cpu_park(id, c.park_slot());
         }
 
@@ -703,6 +730,9 @@ impl OctaneMachine {
         for b in &xio_boards {
             b.bridge().register_locks();
         }
+        for b in &evo_boards {
+            b.bridge().register_locks();
+        }
         flash.register_locks();
         ioc3.register_locks();
         rad.register_locks();
@@ -717,7 +747,8 @@ impl OctaneMachine {
         }
         let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
         let ci_serial = cfg.ci.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        Self::connect_serial(cfg, &ioc3, ci_serial.as_ref())?;
+        let keys = Arc::new(ConsoleKeys::default());
+        Self::connect_serial(cfg, &ioc3, ci_serial.as_ref(), &keys)?;
 
         // The Ethernet on the NAT gateway `[network]` describes.
         let (mut nat, mut frames) = (None, None);
@@ -748,8 +779,10 @@ impl OctaneMachine {
             monitor: Arc::new(monitor),
             monitor_port,
             ci_serial,
+            keys,
             bridge,
             xio_boards,
+            evo_boards,
             ioc3,
             rtc,
             scsi,
@@ -815,8 +848,8 @@ impl OctaneMachine {
     }
 
     /// IOC3's first port is the console unless `machine.console` names the second.
-    fn connect_serial(cfg: &MachineConfig, ioc3: &Ioc3, ci: Option<&Arc<crate::dev::serial_host::CiSerialBackend>>) -> Result<(), String> {
-        let serial = |board, n| crate::dev::serial_dev::connect(cfg, "Octane", board, n, ci, None);
+    fn connect_serial(cfg: &MachineConfig, ioc3: &Ioc3, ci: Option<&Arc<crate::dev::serial_host::CiSerialBackend>>, keys: &Arc<ConsoleKeys>) -> Result<(), String> {
+        let serial = |board, n| crate::dev::serial_dev::connect(cfg, "Octane", board, n, ci, None, Some(keys));
         ioc3.set_serial_backend(0, serial("IOC3 A", 1)?);
         ioc3.set_serial_backend(1, serial("IOC3 B", 2)?);
         Ok(())
@@ -836,6 +869,7 @@ impl OctaneMachine {
         fasttick: Arc<AtomicU64>,
         ids: (Option<u32>, Option<u32>),
         sgiemu_optimizations: bool,
+        parking: Arc<crate::cpu::smp::Parking>,
     ) -> Arc<dyn CpuDevice> {
         let tm = tm.clone();
         crate::cpu::build::build(crate::cpu::build::CpuSpec {
@@ -860,7 +894,7 @@ impl OctaneMachine {
             batch_hook: Some(Box::new(move |exec| {
                 LAST_PC[id as usize].store(exec.core().pc, Ordering::Relaxed);
             })),
-            ..crate::cpu::build::CpuSpec::new(part, sysad, memory)
+            ..crate::cpu::build::CpuSpec::new(part, sysad, memory, parking)
         })
     }
 
@@ -875,6 +909,7 @@ impl OctaneMachine {
             self.rad.clone(),
         ];
         d.extend(self.cards.devices());
+        d.extend(self.evo_boards.iter().map(|b| b.card().clone() as Arc<dyn Device>));
         d.extend(self.vpro.iter().map(|(_, v)| v.clone() as Arc<dyn Device>));
         d.extend(self.gfx.iter().map(|(_, g)| g.clone() as Arc<dyn Device>));
         d
@@ -954,6 +989,9 @@ impl OctaneMachine {
         for b in &self.xio_boards {
             b.bridge().reset();
             b.bridge().reset_pci();
+        }
+        for b in &self.evo_boards {
+            b.power_on();
         }
         self.ioc3.power_on();
         for c in &self.scsi {
@@ -1068,6 +1106,10 @@ impl OctaneMachine {
             let boards = self.xio_boards.iter().map(|b| (format!("xio{}", b.widget()), b.bridge().save_state()));
             t.value("xio_boards", toml::Value::Table(boards.collect()));
         }
+        if !self.evo_boards.is_empty() {
+            let boards = self.evo_boards.iter().map(|b| (format!("xio{}", b.widget()), b.save_state()));
+            t.value("evo_boards", toml::Value::Table(boards.collect()));
+        }
         t
             .value("ioc3", self.ioc3.save_state())
             .value("eth", self.eth.save_state())
@@ -1111,6 +1153,11 @@ impl OctaneMachine {
                 b.bridge().load_state(field(boards, &at).map_err(|_| format!("snapshot has no state for the board at {at}"))?)
                     .map_err(|e| format!("xio_boards: {e}"))?;
             }
+        }
+        for b in &self.evo_boards {
+            let at = format!("xio{}", b.widget());
+            let saved = field(v, "evo_boards").and_then(|boards| field(boards, &at)).map_err(|_| format!("snapshot has no state for the Personal Video board at {at}"))?;
+            b.load_state(saved).map_err(|e| format!("evo_boards: {e}"))?;
         }
         load("xbow", &*self.xbow)?;
         Self::sync_links(&self.phys, &self.xbow);
@@ -1211,9 +1258,7 @@ impl Workstation for OctaneMachine {
         self.ci_serial.clone()
     }
     fn inject_serial_console(&self, bytes: &[u8]) {
-        if let Some(ci) = &self.ci_serial {
-            ci.push_host(bytes);
-        }
+        self.keys.type_in(bytes);
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
@@ -1729,6 +1774,31 @@ mod snapshot_tests {
             let m = machine_with(&prom, &dir, |cfg| cfg.no_audio = true);
             let text = m.monitor.audio_status();
             assert!(text.starts_with("audio: RAD1\n") && text.ends_with("host output: none\n"), "{text}");
+        }).unwrap().join().unwrap();
+    }
+
+    /// A Personal Video board goes in the slot it names, or the first free
+    /// one, and answers IRIX's GIO probe there through the processor's
+    /// address of its widget.
+    #[test]
+    fn a_personal_video_board_answers_the_gio_probe_on_its_port() {
+        std::thread::Builder::new().stack_size(64 << 20).spawn(|| {
+            for (at, port) in [(Some("slot_b"), 11u8), (None, 10)] {
+                let dir = scratch(&format!("personal-video-{port}"));
+                let prom = empty_prom(&dir);
+                let m = machine_with(&prom, &dir, |cfg| {
+                    let mut t = toml::Table::from_iter([("type".to_string(), toml::Value::from(crate::dev::evo::NAME))]);
+                    if let Some(at) = at {
+                        t.insert("at".into(), at.into());
+                    }
+                    cfg.devices.push(crate::devices::ConfiguredDevice::from_table(t).unwrap());
+                });
+                assert_eq!(m.evo_boards.iter().map(|b| b.widget()).collect::<Vec<_>>(), [port]);
+                assert!(m.xbow.carries(port));
+                let word = |off: u64| m.phys.phys.read32(widget_small_base(port) + off + 4).data;
+                assert_eq!(word(crate::dev::bridge::reg::STATUS.into()) & 0x20, 0, "a GIO Bridge");
+                assert_eq!([0x20_0000, 0x60_0000, 0x70_0000, 0x80_0000].map(|slot| word(slot) & 0x7f), [0x11, 0x11, 0x42, 0]);
+            }
         }).unwrap().join().unwrap();
     }
 

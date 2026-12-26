@@ -54,7 +54,7 @@ fn apply_core(core: u32) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn apply_core(core: u32) -> bool {
     if core as usize >= libc::CPU_SETSIZE as usize { return false; }
     use std::mem::MaybeUninit;
@@ -66,7 +66,7 @@ fn apply_core(core: u32) -> bool {
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn apply_core(_core: u32) -> bool {
     false
 }

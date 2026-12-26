@@ -341,6 +341,69 @@ impl SerialBackend for TeeBackend {
     }
 }
 
+/// What the front end types on a machine's console, besides what its host
+/// ends send: the GUI's Shut Down. Read by the console port's [`TypedBackend`].
+#[derive(Default)]
+pub struct ConsoleKeys(Mutex<VecDeque<u8>>);
+
+impl ConsoleKeys {
+    pub fn type_in(&self, bytes: &[u8]) {
+        self.0.lock().extend(bytes);
+        host_io().wake.notify();
+    }
+}
+
+/// The console port's host end, with [`ConsoleKeys`] arriving on it too.
+pub struct TypedBackend {
+    inner: Arc<dyn SerialBackend>,
+    keys: Arc<ConsoleKeys>,
+}
+
+impl TypedBackend {
+    pub fn new(inner: Arc<dyn SerialBackend>, keys: Arc<ConsoleKeys>) -> Self {
+        Self { inner, keys }
+    }
+}
+
+impl SerialBackend for TypedBackend {
+    fn send_byte(&self, byte: u8) {
+        self.inner.send_byte(byte);
+    }
+    fn set_line(&self, line: LineConfig) {
+        self.inner.set_line(line);
+    }
+    fn set_modem(&self, out: ModemOut) {
+        self.inner.set_modem(out);
+    }
+    fn modem_in(&self) -> ModemIn {
+        self.inner.modem_in()
+    }
+    fn bind_timers(&self, tm: &Arc<TimerManager>) {
+        self.inner.bind_timers(tm);
+    }
+    fn raw(&self) -> bool {
+        self.inner.raw()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn flush(&self) {
+        self.inner.flush();
+    }
+    fn queued(&self) -> bool {
+        self.inner.queued()
+    }
+    fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+    fn recv_byte(&self) -> io::Result<u8> {
+        match self.keys.0.lock().pop_front() {
+            Some(b) => Ok(b),
+            None => self.inner.recv_byte(),
+        }
+    }
+}
+
 /// Bind a Unix socket at `path`. A socket file left by an earlier iris is
 /// replaced; one that something still answers on, or any other kind of
 /// file, is an error and left alone.
@@ -996,8 +1059,8 @@ pub(crate) mod tests {
         cfg.serial_backends.a = Some(a.clone());
         cfg.serial_backends.b = Some(b.clone());
         cfg.machine.profile = crate::config::MachineProfile::IndyIp24;
-        let first = crate::dev::serial_dev::connect(&cfg, "Embedded", "A", 2, None, None).unwrap();
-        let second = crate::dev::serial_dev::connect(&cfg, "Embedded", "B", 1, None, None).unwrap();
+        let first = crate::dev::serial_dev::connect(&cfg, "Embedded", "A", 2, None, None, None).unwrap();
+        let second = crate::dev::serial_dev::connect(&cfg, "Embedded", "B", 1, None, None, None).unwrap();
         first.send_byte(b'a');
         second.send_byte(b'b');
         assert_eq!(a.drain_guest(), b"a");

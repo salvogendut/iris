@@ -109,6 +109,31 @@ fn the_polls_the_prom_and_the_bsds_run_terminate() {
 
 const GBE_CTRLSTAT_ADDR: u32 = 0x1600_0000;
 
+/// `tex_coord` is the exact floor of the quotient, for numerators and
+/// divisors of every size and sign: its estimate is corrected in integers.
+#[test]
+fn texture_coordinates_divide_exactly() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut wide = |bits: u32| {
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let v = (next() >> 1 >> (63 - 1 - next() as u32 % bits)) as i64;
+        if next() & 1 != 0 { -v } else { v }
+    };
+    for _ in 0..1_000_000 {
+        let (num, q, scale) = (wide(42), wide(50), if wide(2) > 0 { 16 } else { 1 });
+        if q == 0 {
+            continue;
+        }
+        let n = ((num * scale) << 16) as i128;
+        assert_eq!(texture::tex_coord(num, q, scale) as i128, n.div_euclid(q as i128) - (q < 0 && n.rem_euclid(q as i128) != 0) as i128, "{num:#x} * {scale} / {q:#x}");
+    }
+}
+
 /// How fast the engine replays a recorded trace, for comparing changes
 /// without a guest: IRIS_CRIME_SPEED=trace [IRIS_CRIME_SPEED_PASSES=n].
 /// The trace is parsed first; only the register writes are timed.
@@ -1890,7 +1915,7 @@ fn overlay_pixels_cover_the_normal_planes_and_zero_is_clear() {
 /// still level 1 exactly, 1.4142 is 7/16; 1 and below magnify.
 #[test]
 fn the_level_of_detail_follows_the_real_o2() {
-    let t = Texture { w: 64, h: 64, repeat_s: true, repeat_t: true, linear: false, base: 0, bpt: 4, typ: 2, map_level: 4, max_level: 6, min_filter: 4, subtiled: true };
+    let t = Texture { w: 64, h: 64, repeat_s: true, repeat_t: true, linear: false, base: 0, bpt: 4, typ: 2, map_level: 4, max_level: 6, min_filter: 4, subtiled: true, wbits: 4, trunc: 1 };
     // A step of `ratio` texels a pixel in s, in tex_coord units (2^-30 map).
     let lod = |ratio: f64| CrimeRe::tex_lod(&t, [((ratio / 64.0 * (1u64 << 30) as f64) as i64, 0)]);
     let real = [

@@ -292,6 +292,72 @@ impl VramPtr {
         Some(unsafe { std::slice::from_raw_parts(self.ptr.add(i), n) })
     }
 
+    /// The mutable form of [`words`](Self::words).
+    #[inline(always)]
+    pub fn words_mut(&self, a: u64, n: usize) -> Option<&mut [u64]> {
+        let i = (a >> 3) as usize & self.mask;
+        if i + n > self.mask + 1 {
+            return None;
+        }
+        // SAFETY: in the array (see the type); the caller holds the run
+        // exclusively for the slice's life, as store_quiet's callers do.
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(i), n) })
+    }
+
+    /// Merge `(old & keep) | orv` into every `step`-th word from byte
+    /// address `a`, `n` words in all, marking each written word dirty.
+    /// False when the run wraps the end of memory.
+    #[inline]
+    pub fn fill_words_step(&self, a: u64, n: usize, step: usize, keep: u64, orv: u64) -> bool {
+        let start = (a >> 3) as usize & self.mask;
+        let Some(words) = self.words_mut(a, n * step) else { return false };
+        let mut i = 0;
+        if keep == 0 {
+            while i < words.len() {
+                words[i] = orv;
+                i += step;
+            }
+        } else {
+            while i < words.len() {
+                words[i] = (words[i] & keep) | orv;
+                i += step;
+            }
+        }
+        if !self.dirty.is_null() {
+            for i in 0..n {
+                // SAFETY: the dirty map outlives the pointer (see the type).
+                unsafe { (*self.dirty).mark_word((start + i * step) & self.mask) };
+            }
+        }
+        true
+    }
+
+    /// Merge `(old & keep) | orv` into `n` consecutive 4-byte pixels from
+    /// byte address `a` (4-aligned). A word's first pixel is its high half,
+    /// so whole words take the pair and an odd pixel at either end its half.
+    /// False when the run wraps the end of memory.
+    #[inline]
+    pub fn fill_halves(&self, a: u64, n: usize, keep: u32, orv: u32) -> bool {
+        const LOW: u64 = 0xFFFF_FFFF;
+        if a % 4 != 0 || ((a >> 2) as usize & (self.mask * 2 + 1)) + n > (self.mask + 1) * 2 {
+            return false;
+        }
+        let (keep, orv) = (keep as u64, orv as u64);
+        let (mut a, mut n) = (a, n);
+        if a & 4 != 0 && n > 0 {
+            self.fill_words_step(a, 1, 1, !LOW | keep, orv);
+            a += 4;
+            n -= 1;
+        }
+        if n >= 2 {
+            self.fill_words_step(a, n / 2, 1, keep << 32 | keep, orv << 32 | orv);
+        }
+        if n % 2 != 0 {
+            self.fill_words_step(a + 4 * (n as u64 - 1), 1, 1, keep << 32 | LOW, orv << 32);
+        }
+        true
+    }
+
     /// The value of the n bytes (1 to 8) at byte address a, which lie in
     /// one word: the bits of it they are, the lowest address highest.
     #[inline(always)]

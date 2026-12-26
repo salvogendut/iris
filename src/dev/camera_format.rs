@@ -177,6 +177,28 @@ pub(crate) struct YuyvFrame<'a> {
     pub was_jpeg: bool,
 }
 
+thread_local! {
+    /// The buffer of the capture thread's last converted frame, for its next.
+    static SPARE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An empty buffer for a converted frame, with room for `len` bytes: the last
+/// frame's, so a camera that keeps its size converts without allocating.
+fn spare(len: usize) -> Vec<u8> {
+    let mut out = SPARE.take();
+    out.clear();
+    out.reserve(len);
+    out
+}
+
+impl Drop for YuyvFrame<'_> {
+    fn drop(&mut self) {
+        if let Cow::Owned(v) = std::mem::take(&mut self.data) {
+            SPARE.set(v);
+        }
+    }
+}
+
 /// Why a frame could not be used.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FrameError {
@@ -212,7 +234,7 @@ pub(crate) fn to_yuyv<'a>(format: PixelFormat, width: u32, height: u32,
     -> Result<YuyvFrame<'a>, FrameError>
 {
     if format == PixelFormat::Mjpeg {
-        return decode_mjpeg(data).map(|f| YuyvFrame { was_jpeg: false, ..f });
+        return decode_mjpeg(data);
     }
     let needs_pairs = !matches!(format, PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Gray);
     if width == 0 || height == 0 || (needs_pairs && width % 2 != 0) {
@@ -233,8 +255,9 @@ pub(crate) fn to_yuyv<'a>(format: PixelFormat, width: u32, height: u32,
         // A camera that claims an uncompressed format but sends JPEG: decode
         // it rather than drop every frame.
         if data.starts_with(&[0xFF, 0xD8]) {
-            if let Ok(f) = decode_mjpeg(data) {
-                return Ok(YuyvFrame { was_jpeg: true, ..f });
+            if let Ok(mut f) = decode_mjpeg(data) {
+                f.was_jpeg = true;
+                return Ok(f);
             }
         }
         return Err(FrameError::Short { format, width, height, got: data.len(), expected });
@@ -271,7 +294,7 @@ pub(crate) fn infer_stride(format: PixelFormat, width: u32, height: u32, len: us
 // ─── Conversions ─────────────────────────────────────────────────────────────
 
 fn compact_rows(src: &[u8], row: usize, h: usize, stride: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row * h);
+    let mut out = spare(row * h);
     for y in 0..h {
         out.extend_from_slice(&src[y * stride..y * stride + row]);
     }
@@ -279,7 +302,7 @@ fn compact_rows(src: &[u8], row: usize, h: usize, stride: usize) -> Vec<u8> {
 }
 
 fn uyvy_to_yuyv(src: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(w * h * 2);
+    let mut out = spare(w * h * 2);
     for y in 0..h {
         for q in src[y * stride..y * stride + w * 2].chunks_exact(4) {
             out.extend_from_slice(&[q[1], q[0], q[3], q[2]]);
@@ -290,7 +313,7 @@ fn uyvy_to_yuyv(src: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
 
 fn nv12_to_yuyv(src: &[u8], w: usize, h: usize) -> Vec<u8> {
     let (luma, chroma) = src.split_at(w * h);
-    let mut out = Vec::with_capacity(w * h * 2);
+    let mut out = spare(w * h * 2);
     for y in 0..h {
         let yrow = &luma[y * w..(y + 1) * w];
         let crow = &chroma[(y / 2) * w..(y / 2 + 1) * w];
@@ -299,6 +322,31 @@ fn nv12_to_yuyv(src: &[u8], w: usize, h: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The middle 4:3 of a two-plane 4:2:0 frame, as one tightly packed NV12
+/// buffer with its size. `y` and `uv` are the planes, each with its own row
+/// stride. A frame that is already 4:3 is only packed. `None` for a frame too
+/// small to cut or planes shorter than the size says.
+#[cfg_attr(not(any(target_os = "ios", target_os = "android", iris_camera_avf, test)), allow(dead_code))]
+pub(crate) fn nv12_middle_4x3(y: &[u8], y_stride: usize, uv: &[u8], uv_stride: usize,
+                              w: usize, h: usize) -> Option<(Vec<u8>, u32, u32)> {
+    let (w, h) = (w & !1, h & !1);
+    let (cw, ch) = if w * 3 > h * 4 { ((h * 4 / 3) & !1, h) } else { (w, (w * 3 / 4) & !1) };
+    if cw == 0 || ch == 0 || y_stride < w || uv_stride < w
+        || y.len() < y_stride * (h - 1) + w || uv.len() < uv_stride * (h / 2 - 1) + w
+    {
+        return None;
+    }
+    let (x0, y0) = (((w - cw) / 2) & !1, ((h - ch) / 2) & !1);
+    let mut out = Vec::with_capacity(cw * ch * 3 / 2);
+    for row in y0..y0 + ch {
+        out.extend_from_slice(&y[row * y_stride + x0..][..cw]);
+    }
+    for row in y0 / 2..(y0 + ch) / 2 {
+        out.extend_from_slice(&uv[row * uv_stride + x0..][..cw]);
+    }
+    Some((out, cw as u32, ch as u32))
 }
 
 /// BT.601 studio-range Y'CbCr from full-range RGB, in 8.8 fixed point.
@@ -312,7 +360,7 @@ fn rgb_to_ycbcr(r: i32, g: i32, b: i32) -> (u8, i32, i32) {
 /// Packed RGB (or BGR) to YUYV. An odd width loses its last column.
 fn rgb_to_yuyv(src: &[u8], w: usize, h: usize, stride: usize, bgr: bool) -> Vec<u8> {
     let pairs = w / 2;
-    let mut out = Vec::with_capacity(pairs * 4 * h);
+    let mut out = spare(pairs * 4 * h);
     for y in 0..h {
         let row = &src[y * stride..y * stride + w * 3];
         for p in 0..pairs {
@@ -338,7 +386,7 @@ fn rgb_to_yuyv(src: &[u8], w: usize, h: usize, stride: usize, bgr: bool) -> Vec<
 fn gray_to_yuyv(src: &[u8], w: usize, h: usize, stride: usize) -> Vec<u8> {
     let pairs = w / 2;
     let luma = |g: u8| (16 + (g as u32 * 219 + 127) / 255) as u8;
-    let mut out = Vec::with_capacity(pairs * 4 * h);
+    let mut out = spare(pairs * 4 * h);
     for y in 0..h {
         let row = &src[y * stride..y * stride + w];
         for p in 0..pairs {
@@ -411,6 +459,32 @@ fn decode_mjpeg(data: &[u8]) -> Result<YuyvFrame<'static>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_middle_4x3_of_a_portrait_and_of_a_wide_frame_is_kept() {
+        // 4 wide, 8 high, rows padded to 6 bytes: luma holds its row number,
+        // chroma 100 + its row number.
+        let y: Vec<u8> = (0..8u8).flat_map(|r| [r, r, r, r, 0xEE, 0xEE]).collect();
+        let uv: Vec<u8> = (0..4u8).flat_map(|r| [100 + r, 100 + r, 100 + r, 100 + r, 0xEE, 0xEE]).collect();
+        let (out, w, h) = nv12_middle_4x3(&y, 6, &uv, 6, 4, 8).unwrap();
+        // 4:3 of 4 wide is 3 high, 2 once even: rows 2 and 3, chroma row 1.
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(out, [2, 2, 2, 2, 3, 3, 3, 3, 101, 101, 101, 101]);
+
+        // 16 wide, 6 high: the middle 8 columns, from column 4.
+        let y: Vec<u8> = (0..6).flat_map(|_| 0..16u8).collect();
+        let uv: Vec<u8> = (0..3).flat_map(|_| 50..66u8).collect();
+        let (out, w, h) = nv12_middle_4x3(&y, 16, &uv, 16, 16, 6).unwrap();
+        assert_eq!((w, h), (8, 6));
+        assert_eq!(&out[..8], [4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(&out[48..56], [54, 55, 56, 57, 58, 59, 60, 61]);
+        assert_eq!(out.len(), 8 * 6 * 3 / 2);
+        assert!(to_yuyv(PixelFormat::Nv12, w, h, None, &out).is_ok());
+
+        // Already 4:3: packed whole. Planes too short: refused.
+        assert_eq!(nv12_middle_4x3(&[9; 48], 8, &[7; 24], 8, 8, 6).unwrap().0.len(), 72);
+        assert!(nv12_middle_4x3(&[9; 40], 8, &[7; 24], 8, 8, 6).is_none());
+    }
     use PixelFormat::*;
 
     const NTSC: (u32, u32) = (640, 486);
